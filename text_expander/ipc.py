@@ -14,10 +14,11 @@ COMMANDS = frozenset({"picker", "show"})
 
 
 def socket_name() -> str:
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime_dir:
-        # Same private directory as the single-instance lock, rather than Qt's /tmp default.
-        return str(Path(runtime_dir) / APP_ID / "ipc.sock")
+    if os.name != "nt":
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        if runtime_dir:
+            # Same private directory as the single-instance lock, rather than Qt's /tmp default.
+            return str(Path(runtime_dir) / APP_ID / "ipc.sock")
     return f"{APP_ID}-{os.getuid() if hasattr(os, 'getuid') else getpass.getuser()}"
 
 

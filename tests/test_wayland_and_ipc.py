@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -72,16 +74,17 @@ class IpcTests(unittest.TestCase):
     def test_second_invocation_reaches_running_instance(self) -> None:
         received: list[str] = []
         with tempfile.TemporaryDirectory() as tmpdir:
-            name = os.path.join(tmpdir, "ipc.sock")
+            name = f"flitkey-ipc-test-{os.getpid()}" if sys.platform == "win32" else os.path.join(tmpdir, "ipc.sock")
             server = ipc.serve(name, received.append)
             self.assertIsNotNone(server)
             try:
                 self.assertTrue(ipc.send(name, "picker"))
                 self.assertTrue(ipc.send(name, "rm -rf /"))  # unknown commands are dropped
-                for _ in range(20):
+                for _ in range(50):
                     app.processEvents()
                     if len(received) == 1:
                         break
+                    time.sleep(0.01)
             finally:
                 server.close()
         self.assertEqual(received, ["picker"])

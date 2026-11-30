@@ -801,7 +801,7 @@ class WindowsBackend(RuntimeBackend):
         if not key_name:
             return False
 
-        if self._api_ready:
+        if self._api_ready and self._running:
             self._reconcile_modifiers()
         with self._state_lock:
             modifiers: list[str] = []
@@ -1023,7 +1023,7 @@ class WindowsBackend(RuntimeBackend):
         if not key_name:
             return False
 
-        if self._api_ready:
+        if self._api_ready and self._running:
             self._reconcile_modifiers()
         with self._state_lock:
             modifiers: list[str] = []
@@ -1063,7 +1063,7 @@ class WindowsBackend(RuntimeBackend):
         return self._SPECIAL_HOTKEY_NAMES.get(vk_code)
 
     def _has_command_modifier(self) -> bool:
-        if self._api_ready:
+        if self._api_ready and self._running:
             self._reconcile_modifiers()
         if self._pressed_vks & self._WIN_VKS:
             return True

@@ -280,6 +280,7 @@ class NewFeaturesTests(unittest.TestCase):
         self.assertEqual([window.snippet_table.isRowHidden(r) for r in range(3)], [False, True, True])
         self.assertFalse(window.remove_pack_button.isVisibleTo(window))
 
+    @LINUX_ONLY
     def test_word_boundary_expansion_linux(self) -> None:
         wb_snippet = Snippet(label="WB", trigger_type="keyword", keyword=":wb", expansion_text="word boundary", word_boundary=True)
         norm_snippet = Snippet(label="Norm", trigger_type="keyword", keyword=":norm", expansion_text="normal", word_boundary=False)
@@ -366,6 +367,7 @@ class NewFeaturesTests(unittest.TestCase):
         self.assertFalse(backend.is_app_excluded("google-chrome"))
         self.assertFalse(backend.is_app_excluded(""))
 
+    @LINUX_ONLY
     def test_x11_backend_app_exclusion_clears_buffer_and_ignores_key(self) -> None:
         self.backend.set_excluded_apps(["keepass"])
         with patch.object(self.backend, "_active_window_name", return_value="KeePassXC"):
@@ -487,25 +489,35 @@ class NewFeaturesTests(unittest.TestCase):
         self.assertEqual(normalize_hotkey("Ctrl+"), "")
 
     def test_ipc_socket_name_fallback_and_serve_nested_dir(self) -> None:
+        import time
         from text_expander import ipc
 
-        with patch.dict(os.environ, {}, clear=True), patch.object(os, "getuid", create=True):
-            delattr(os, "getuid")
-            with patch("getpass.getuser", return_value="winuser"):
+        with patch.dict(os.environ, {}, clear=True), patch("getpass.getuser", return_value="winuser"):
+            if hasattr(os, "getuid"):
+                orig_getuid = os.getuid
+                delattr(os, "getuid")
+                try:
+                    self.assertEqual(ipc.socket_name(), "flitkey-winuser")
+                finally:
+                    os.getuid = orig_getuid
+            else:
                 self.assertEqual(ipc.socket_name(), "flitkey-winuser")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             nested = Path(tmpdir) / "sub" / "dir" / "ipc.sock"
+            pipe_name = f"flitkey-test-ipc-{os.getpid()}" if sys.platform == "win32" else str(nested)
             received: list[str] = []
-            server = ipc.serve(str(nested), received.append)
+            server = ipc.serve(pipe_name, received.append)
             self.assertIsNotNone(server)
             try:
-                self.assertTrue(nested.parent.exists())
-                self.assertTrue(ipc.send(str(nested), "show"))
-                for _ in range(20):
+                if sys.platform != "win32":
+                    self.assertTrue(nested.parent.exists())
+                self.assertTrue(ipc.send(pipe_name, "show"))
+                for _ in range(50):
                     app.processEvents()
                     if received:
                         break
+                    time.sleep(0.01)
             finally:
                 server.close()
             self.assertEqual(received, ["show"])

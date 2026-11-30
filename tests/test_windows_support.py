@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -164,6 +165,7 @@ class WindowsSupportTests(unittest.TestCase):
             self.assertEqual(lock_path.read_text(encoding="utf-8"), str(os.getpid()))
             lock2.release()
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX permissions test")
     def test_posix_single_instance_fallback_chmods_0700(self) -> None:
         from text_expander.single_instance import SingleInstanceLock
         import tempfile
