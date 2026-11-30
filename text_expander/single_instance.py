@@ -14,11 +14,14 @@ class SingleInstanceLock:
     """
 
     def __init__(self, name: str) -> None:
+        self._name = name
         self._path = self._lock_path(name)
         self._acquired = False
+        self._mutex_handle: int | None = None
 
     @staticmethod
     def _lock_path(name: str) -> Path:
+        is_posix_fallback = False
         if sys.platform == "win32":
             base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
             directory = Path(base) / name
@@ -34,7 +37,13 @@ class SingleInstanceLock:
                 uid = os.getuid()
                 user = getpass.getuser()
                 directory = Path(tempfile.gettempdir()) / f"{name}-{uid}-{user}"
+                is_posix_fallback = True
         directory.mkdir(parents=True, exist_ok=True)
+        if is_posix_fallback:
+            try:
+                directory.chmod(0o700)
+            except OSError:
+                pass
         return directory / "instance.lock"
 
     def acquire(self) -> bool:
@@ -42,7 +51,20 @@ class SingleInstanceLock:
         if self._acquired:
             return True
 
-        if self._path.exists():
+        if sys.platform == "win32":
+            if not self._create_windows_mutex():
+                return False
+            if self._path.exists():
+                # When the named kernel mutex was newly created, any leftover PID
+                # file is guaranteed stale (e.g. reboot or PID reuse).
+                if self._mutex_handle is None and not self._lock_is_stale():
+                    return False
+                try:
+                    self._path.unlink()
+                except OSError:
+                    self._close_windows_mutex()
+                    return False
+        elif self._path.exists():
             if not self._lock_is_stale():
                 return False
             try:
@@ -57,8 +79,12 @@ class SingleInstanceLock:
                 handle.write(str(os.getpid()))
         except FileExistsError:
             # Lost a race with another instance between the check and create.
+            if sys.platform == "win32":
+                self._close_windows_mutex()
             return False
         except OSError:
+            if sys.platform == "win32":
+                self._close_windows_mutex()
             return False
 
         self._acquired = True
@@ -106,8 +132,38 @@ class SingleInstanceLock:
     def release(self) -> None:
         if not self._acquired:
             return
+        if sys.platform == "win32":
+            self._close_windows_mutex()
         try:
             self._path.unlink()
         except OSError:
             pass
         self._acquired = False
+
+    def _create_windows_mutex(self) -> bool:
+        try:
+            import ctypes
+
+            ERROR_ALREADY_EXISTS = 183
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            mutex_name = "FlitKey_SingleInstance_Mutex"
+            handle = kernel32.CreateMutexW(None, False, mutex_name)
+            if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(handle)
+                self._mutex_handle = None
+                return False
+            self._mutex_handle = handle or None
+            return True
+        except Exception:
+            return True
+
+    def _close_windows_mutex(self) -> None:
+        if self._mutex_handle:
+            try:
+                import ctypes
+
+                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                kernel32.CloseHandle(self._mutex_handle)
+            except Exception:
+                pass
+            self._mutex_handle = None

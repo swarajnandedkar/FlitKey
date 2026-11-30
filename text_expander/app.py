@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from PyQt6.QtCore import QObject
@@ -15,7 +16,7 @@ from .gui.packs_dialog import PacksDialog
 from .gui.picker_dialog import SnippetPickerDialog
 from .gui.snippet_dialog import SnippetDialog
 from .importers import import_snippets_from_file
-from .models import Snippet, normalize_hotkey
+from .models import Settings, Snippet, normalize_hotkey
 from .packs import load_pack_snippets, merge_pack_snippets
 from .platform import install_launcher, set_autostart
 from .placeholders import collect_fields, render_placeholders
@@ -33,6 +34,9 @@ class AppController(QObject):
         self.window.update_settings(self.settings)
 
         self.backend = create_backend()
+        self._tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+        self._active_modal_open = False
+        self.backend.capability_report.tray_supported = self._tray_available
         self.window.update_capabilities(self.backend.capability_report)
 
         self.tray = QSystemTrayIcon(self._load_icon(), self.app)
@@ -52,10 +56,13 @@ class AppController(QObject):
         self.window.picker_requested.connect(self.open_picker)
         self.window.remove_pack_requested.connect(self.remove_pack)
         self.window.excluded_apps_requested.connect(self.open_excluded_apps)
+        self.window.export_data_requested.connect(self.export_data)
+        self.window.import_backup_requested.connect(self.import_data)
+        self.window.delete_all_data_requested.connect(self.delete_all_data)
+        self.window.quit_requested.connect(self.quit)
 
         self.window.start_minimized_checkbox.toggled.connect(self._settings_checkbox_changed)
         self.window.case_sensitive_checkbox.toggled.connect(self._settings_checkbox_changed)
-        self.window.notify_checkbox.toggled.connect(self._settings_checkbox_changed)
         self.backend.status_changed.connect(self._update_status)
         self.backend.snippet_triggered.connect(self._notify_snippet_triggered)
         self.backend.fill_requested.connect(self._fill_and_inject)
@@ -66,7 +73,8 @@ class AppController(QObject):
             set_autostart(True)
 
         self._start_backend()
-        self.tray.show()
+        if self._tray_available:
+            self.tray.show()
         self._update_status(self.backend.capability_report.status_message)
 
     def _load_icon(self) -> QIcon:
@@ -123,7 +131,7 @@ class AppController(QObject):
         self._sync_pause_action()
 
     def show_initial_window(self, start_minimized: bool = False) -> None:
-        if start_minimized and self.settings.start_minimized:
+        if start_minimized or (self._tray_available and self.settings.start_minimized):
             return
         self.show_window()
 
@@ -150,8 +158,7 @@ class AppController(QObject):
         dialog = SnippetDialog(self.window)
         if dialog.exec():
             snippet = dialog.snippet()
-            if self._duplicate_hotkey(snippet):
-                QMessageBox.warning(self.window, "Duplicate hotkey", "Another snippet already uses that hotkey.")
+            if not self._validate_snippet(snippet):
                 return
             self.snippets.append(snippet)
             self._persist_and_reload()
@@ -163,8 +170,7 @@ class AppController(QObject):
         dialog = SnippetDialog(self.window, snippet)
         if dialog.exec():
             replacement = dialog.snippet()
-            if self._duplicate_hotkey(replacement, exclude_id=snippet_id):
-                QMessageBox.warning(self.window, "Duplicate hotkey", "Another snippet already uses that hotkey.")
+            if not self._validate_snippet(replacement, exclude_id=snippet_id):
                 return
             index = self.snippets.index(snippet)
             self.snippets[index] = replacement
@@ -204,12 +210,18 @@ class AppController(QObject):
                 )
                 return
 
-            self.snippets.extend(imported)
+            updated_snippets, added_count = merge_pack_snippets(self.snippets, imported)
+            skipped_count = len(imported) - added_count
+            self.snippets = updated_snippets
             self._persist_and_reload()
+            if skipped_count:
+                message = f"Imported {added_count} new snippet(s); skipped {skipped_count} duplicate(s)."
+            else:
+                message = f"Successfully imported {added_count} snippet(s)."
             QMessageBox.information(
                 self.window,
                 "Import Successful",
-                f"Successfully imported {len(imported)} snippet(s).",
+                message,
             )
         except Exception as error:
             QMessageBox.warning(
@@ -325,35 +337,60 @@ class AppController(QObject):
         if confirm != QMessageBox.StandardButton.Yes:
             return
         delete_state()
-        self.snippets, self.settings = [], self.settings.__class__()
-        self._persist_and_reload()
+        set_autostart(False)
+        self.snippets, self.settings = [], Settings()
+        self._reload_ui_and_backend()
         QMessageBox.information(
             self.window,
             "Delete All Data",
             "All local data has been deleted.",
         )
 
+    def _wait_for_focus_restore(self) -> None:
+        self.app.processEvents()
+        time.sleep(0.08)
+
     def open_picker(self) -> None:
-        dialog = SnippetPickerDialog(self.snippets, self.window)
-        if not dialog.exec() or not dialog.selected_snippet:
+        if self._active_modal_open:
             return
-        self._inject_or_copy(dialog.selected_snippet)
+        self._active_modal_open = True
+        try:
+            parent = self.window if self.window.isVisible() else None
+            dialog = SnippetPickerDialog(self.snippets, parent)
+            dialog.raise_()
+            dialog.activateWindow()
+            if not dialog.exec() or not dialog.selected_snippet:
+                return
+            self._inject_or_copy(dialog.selected_snippet)
+        finally:
+            self._active_modal_open = False
 
     def _prompt_fields(self, snippet: Snippet) -> dict[str, str] | None:
         """Return field values for the snippet, or None if it needs none / the user cancelled."""
         fields = collect_fields(snippet.expansion_text)
         if not fields:
             return {}
-        dialog = FillDialog(snippet.label, fields, self.window)
+        parent = self.window if self.window.isVisible() else None
+        dialog = FillDialog(snippet.label, fields, parent)
+        dialog.raise_()
+        dialog.activateWindow()
         return dialog.values() if dialog.exec() else None
 
     def _fill_and_inject(self, snippet_id: str, preserve_trailing_newline: bool) -> None:
+        if self._active_modal_open:
+            return
         snippet = self._find_snippet(snippet_id)
         if not snippet:
             return
-        values = self._prompt_fields(snippet)
+        self._active_modal_open = True
+        try:
+            values = self._prompt_fields(snippet)
+        finally:
+            self._active_modal_open = False
         if values is None:
             return
+        if self.backend.can_inject_text():
+            self._wait_for_focus_restore()
         if self.backend.inject_text(snippet.expansion_text, preserve_trailing_newline, values):
             self._notify_snippet_triggered(snippet.id)
 
@@ -362,6 +399,7 @@ class AppController(QObject):
         if values is None:
             return
         if self.backend.can_inject_text():
+            self._wait_for_focus_restore()
             if self.backend.inject_text(snippet.expansion_text, values=values):
                 self._notify_snippet_triggered(snippet.id)
                 return
@@ -370,7 +408,7 @@ class AppController(QObject):
         clipboard = QGuiApplication.clipboard()
         clipboard.setText(rendered_text)
         self._record_use(snippet)
-        if self.settings.notify_on_expansion:
+        if self.settings.notify_on_expansion and self._tray_available:
             self.tray.showMessage(f"{APP_NAME} copied text", f"{snippet.label} copied to clipboard.")
 
     def _settings_checkbox_changed(self) -> None:
@@ -383,13 +421,61 @@ class AppController(QObject):
     def _persist(self) -> None:
         save_state(self.snippets, self.settings)
 
-    def _persist_and_reload(self) -> None:
-        self._persist()
+    def _reload_ui_and_backend(self) -> None:
         self.window.update_snippets(self.snippets)
         self.window.update_settings(self.settings)
         self.backend.set_pause_hotkey(self.settings.pause_hotkey)
         self.backend.set_excluded_apps(self.settings.excluded_apps)
         self.backend.reload(self.snippets, self.settings.case_sensitive)
+        self.backend.set_paused(self.settings.paused)
+        self._sync_pause_action()
+
+    def _persist_and_reload(self) -> None:
+        self._persist()
+        self._reload_ui_and_backend()
+
+    def _find_snippet(self, snippet_id: str) -> Snippet | None:
+        return next((snippet for snippet in self.snippets if snippet.id == snippet_id), None)
+
+    def _conflicts_with_pause_hotkey(self, candidate: Snippet) -> bool:
+        if candidate.trigger_type != "hotkey" or not candidate.hotkey:
+            return False
+        pause_hotkey = normalize_hotkey(self.settings.pause_hotkey)
+        return bool(pause_hotkey and normalize_hotkey(candidate.hotkey) == pause_hotkey)
+
+    def _duplicate_enabled_keyword(self, candidate: Snippet, exclude_id: str | None = None) -> Snippet | None:
+        if candidate.trigger_type != "keyword" or not candidate.enabled or not candidate.keyword:
+            return None
+        target = candidate.keyword if self.settings.case_sensitive else candidate.keyword.lower()
+        for snippet in self.snippets:
+            if snippet.id == exclude_id or not snippet.enabled or snippet.trigger_type != "keyword":
+                continue
+            existing = snippet.keyword if self.settings.case_sensitive else snippet.keyword.lower()
+            if existing == target:
+                return snippet
+        return None
+
+    def _validate_snippet(self, candidate: Snippet, exclude_id: str | None = None) -> bool:
+        if self._conflicts_with_pause_hotkey(candidate):
+            QMessageBox.warning(
+                self.window,
+                "Reserved hotkey",
+                f"That hotkey is reserved for Pause/Resume ({self.settings.pause_hotkey}).",
+            )
+            return False
+        if self._duplicate_hotkey(candidate, exclude_id=exclude_id):
+            QMessageBox.warning(self.window, "Duplicate hotkey", "Another snippet already uses that hotkey.")
+            return False
+        duplicate = self._duplicate_enabled_keyword(candidate, exclude_id=exclude_id)
+        if duplicate is not None:
+            confirm = QMessageBox.question(
+                self.window,
+                "Duplicate keyword",
+                f"Another enabled snippet ('{duplicate.label}') already uses keyword '{candidate.keyword}'.\n\nSave anyway?",
+            )
+            if confirm != QMessageBox.StandardButton.Yes:
+                return False
+        return True
 
     def _find_snippet(self, snippet_id: str) -> Snippet | None:
         return next((snippet for snippet in self.snippets if snippet.id == snippet_id), None)
@@ -425,7 +511,7 @@ class AppController(QObject):
         if not snippet:
             return
         self._record_use(snippet)
-        if self.settings.notify_on_expansion:
+        if self.settings.notify_on_expansion and self._tray_available:
             self.tray.showMessage(f"{APP_NAME} expanded a snippet", snippet.label)
 
     def _sync_pause_action(self) -> None:

@@ -60,30 +60,47 @@ class WaylandBackend(RuntimeBackend):
         if not self.typer:
             return False
         rendered = render_placeholders(text, values)
-        if not preserve_trailing_newline and rendered.endswith(("\n", "\r")):
-            rendered = rendered[:-2] if rendered.endswith("\r\n") else rendered[:-1]
+        rendered = rendered.replace("\r\n", "\n").replace("\r", "\n")
+        if not preserve_trailing_newline and rendered.endswith("\n"):
+            rendered = rendered[:-1]
 
         cursor_index = rendered.find("{{cursor}}")
         if cursor_index != -1:
-            typed = rendered[:cursor_index] + rendered[cursor_index + len("{{cursor}}") :]
-            move_left = len(rendered) - cursor_index - len("{{cursor}}")
+            before_cursor = rendered[:cursor_index]
+            after_cursor = rendered[cursor_index + len("{{cursor}}"):].replace("{{cursor}}", "")
+            typed = before_cursor + after_cursor
+            move_left = len(after_cursor)
         else:
             typed, move_left = rendered, 0
 
-        # ponytail: types character-by-character; newlines press Return, so multi-line
+        # Types character-by-character; newlines press Return, so multi-line
         # snippets can submit chat inputs. Switch to wl-copy + paste if that bites.
         if self.typer == "wtype":
             type_cmd, type_input = ["wtype", "-"], typed
             left_cmd = ["wtype", *(["-k", "Left"] * move_left)]
         else:
-            type_cmd, type_input = ["ydotool", "type", "--", typed], None
+            type_cmd, type_input = ["ydotool", "type", "--file", "-"], typed
             left_cmd = ["ydotool", "key", *([f"{_KEY_LEFT_EVDEV}:1", f"{_KEY_LEFT_EVDEV}:0"] * move_left)]
 
         try:
             if typed:
-                subprocess.run(type_cmd, input=type_input, text=True, check=True, timeout=10.0)
+                subprocess.run(
+                    type_cmd,
+                    input=type_input,
+                    text=True,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10.0,
+                )
             if move_left:
-                subprocess.run(left_cmd, check=True, timeout=5.0)
+                subprocess.run(
+                    left_cmd,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                )
         except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             return False
         return True

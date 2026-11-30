@@ -164,13 +164,44 @@
           <input type="checkbox" id="chk-paused">
         </div>
 
-        <div style="margin-top: 20px;">
+        <div class="setting-item">
+          <div>
+            <div style="font-weight: 600;">Confirm Clipboard Expansion</div>
+            <div style="font-size: 12px; color: var(--text-muted);">Prompt before inserting sensitive clipboard data</div>
+          </div>
+          <input type="checkbox" id="chk-confirm-clipboard">
+        </div>
+
+        <div class="setting-item">
+          <div>
+            <div style="font-weight: 600;">Site Access Mode</div>
+            <div style="font-size: 12px; color: var(--text-muted);">Control where triggers can expand</div>
+          </div>
+          <select id="select-site-mode" style="padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border-color);">
+            <option value="denylist">Denylist (Active except blocked)</option>
+            <option value="allowlist">Allowlist (Only on allowed sites)</option>
+          </select>
+        </div>
+
+        <div style="margin-top: 10px;">
+          <div style="font-weight: 600; font-size: 13px; margin-bottom: 4px;">Blocked / Disabled Sites</div>
+          <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 8px;">Sensitive login/banking sites are blocked by default.</div>
+          <div style="display: flex; gap: 6px; margin-bottom: 8px;">
+            <input type="text" id="input-new-domain" class="search-input" placeholder="e.g. internal.corp.com" style="flex: 1; font-size: 12px; padding: 6px 10px;">
+            <button id="btn-add-domain" class="btn btn-sm">+ Add</button>
+          </div>
+          <div id="domains-list" style="max-height: 120px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 6px; padding: 6px; font-size: 12px; display: flex; flex-direction: column; gap: 4px; background: var(--bg-color);">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+
+        <div style="margin-top: 14px;">
           <h3 class="panel-title" style="font-size: 14px; margin-bottom: 8px;">Dynamic Placeholders Reference</h3>
           <ul style="font-size: 12px; color: var(--text-muted); padding-left: 18px; line-height: 1.8;">
             <li><code>{{date}}</code> - Current Date (YYYY-MM-DD)</li>
             <li><code>{{time}}</code> - Current Time (HH:MM)</li>
             <li><code>{{datetime}}</code> - Date and Time</li>
-            <li><code>{{clipboard}}</code> - Injects Clipboard Text</li>
+            <li><code>{{clipboard}}</code> - Injects Clipboard Text (Requires permission)</li>
             <li><code>{{cursor}}</code> - Sets final cursor position</li>
           </ul>
         </div>
@@ -192,7 +223,7 @@
         <label class="form-label">Trigger Type</label>
         <select id="input-trigger-type" class="form-control">
           <option value="keyword">Typed Keyword</option>
-          <option value="hotkey">Global Hotkey</option>
+          <option value="manual">Quick Insert Only (No trigger)</option>
         </select>
       </div>
 
@@ -201,14 +232,16 @@
         <input type="text" id="input-keyword" class="form-control" placeholder="e.g. !date">
       </div>
 
-      <div class="form-group" id="group-hotkey" style="display: none;">
-        <label class="form-label">Hotkey Trigger</label>
-        <input type="text" id="input-hotkey" class="form-control" placeholder="e.g. Ctrl+Shift+D">
-      </div>
-
       <div class="form-group">
         <label class="form-label">Expansion Text</label>
         <textarea id="input-expansion" class="form-control" placeholder="Text to expand. Supports {{date}}, {{time}}, {{datetime}}, {{clipboard}}, {{cursor}}"></textarea>
+      </div>
+
+      <div class="form-group" id="group-clipboard" style="display: none; background: #fef3c7; border: 1px solid #fde68a; border-radius: 6px; padding: 10px 12px;">
+        <label style="display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: #92400e; cursor: pointer; user-select: none;">
+          <input type="checkbox" id="input-clipboard" style="margin-top: 2px;">
+          <span><strong>Allow reading clipboard</strong> (Enables <code>{{clipboard}}</code>. ⚠️ Warning: May paste copied passwords or secrets.)</span>
+        </label>
       </div>
 
       <div class="form-actions">

@@ -13,23 +13,115 @@ document.addEventListener('DOMContentLoaded', async () => {
   const btnAdd = document.getElementById('btn-add');
   const btnOptions = document.getElementById('btn-options');
 
+  const siteIndicator = document.getElementById('site-indicator');
+  const siteDomain = document.getElementById('site-domain');
+  const siteBadge = document.getElementById('site-badge');
+  const btnToggleSite = document.getElementById('btn-toggle-site');
+  const popupError = document.getElementById('popup-error');
+
   const modalOverlay = document.getElementById('modal-overlay');
   const modalTitle = document.getElementById('modal-title');
   const inputLabel = document.getElementById('input-label');
   const inputTriggerType = document.getElementById('input-trigger-type');
   const inputKeyword = document.getElementById('input-keyword');
-  const inputHotkey = document.getElementById('input-hotkey');
   const inputExpansion = document.getElementById('input-expansion');
   const groupKeyword = document.getElementById('group-keyword');
-  const groupHotkey = document.getElementById('group-hotkey');
+  const groupClipboard = document.getElementById('group-clipboard');
+  const inputClipboard = document.getElementById('input-clipboard');
   const btnSaveModal = document.getElementById('btn-save-modal');
   const btnCancelModal = document.getElementById('btn-cancel-modal');
+
+  function showPopupError(message) {
+    if (popupError) {
+      popupError.textContent = message;
+      popupError.style.display = 'block';
+    } else {
+      alert(message);
+    }
+  }
+
+  function clearPopupError() {
+    if (popupError) {
+      popupError.textContent = '';
+      popupError.style.display = 'none';
+    }
+  }
+
+  let currentHostname = '';
+
+  async function checkCurrentTabSite() {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tab && tab.url) {
+        try {
+          const u = new URL(tab.url);
+          if (u.protocol.startsWith('http')) {
+            currentHostname = u.hostname;
+          } else {
+            currentHostname = '';
+          }
+        } catch (e) {
+          currentHostname = '';
+        }
+      }
+    } catch (e) {}
+    updateSiteUI();
+  }
+
+  function updateSiteUI() {
+    const siteBar = document.getElementById('site-security-bar');
+    if (!siteBar) return;
+    if (!currentHostname) {
+      siteBar.style.display = 'none';
+      return;
+    }
+    siteBar.style.display = 'flex';
+    siteDomain.textContent = currentHostname;
+
+    const isSensitive = FlitKeyStorage.isSensitiveDomain(currentHostname);
+    siteBadge.style.display = isSensitive ? 'inline-block' : 'none';
+
+    const isAllowed = FlitKeyStorage.isDomainAllowed(currentHostname, settings);
+    if (isAllowed) {
+      siteIndicator.style.background = '#22c55e';
+      btnToggleSite.textContent = 'Disable on site';
+      btnToggleSite.style.color = '#dc2626';
+    } else {
+      siteIndicator.style.background = '#ef4444';
+      btnToggleSite.textContent = 'Enable on site';
+      btnToggleSite.style.color = '#16a34a';
+    }
+  }
+
+  btnToggleSite.addEventListener('click', async () => {
+    if (!currentHostname) return;
+    const isAllowed = FlitKeyStorage.isDomainAllowed(currentHostname, settings);
+    settings.disabled_domains = settings.disabled_domains || [];
+    settings.enabled_domains = settings.enabled_domains || [];
+
+    if (isAllowed) {
+      if (!settings.disabled_domains.includes(currentHostname)) {
+        settings.disabled_domains.push(currentHostname);
+      }
+      settings.enabled_domains = settings.enabled_domains.filter(d => d !== currentHostname);
+    } else {
+      if (!settings.enabled_domains.includes(currentHostname)) {
+        settings.enabled_domains.push(currentHostname);
+      }
+      settings.disabled_domains = settings.disabled_domains.filter(d => d !== currentHostname);
+    }
+
+    await FlitKeyStorage.saveSettings(settings);
+    chrome.runtime.sendMessage({ action: 'SAVE_SETTINGS', settings });
+    updateSiteUI();
+  });
 
   async function refreshData() {
     const state = await FlitKeyStorage.getState();
     snippets = state.snippets || [];
     settings = state.settings || {};
     updatePauseUI();
+    await checkCurrentTabSite();
     renderSnippets();
   }
 
@@ -71,7 +163,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const card = document.createElement('div');
       card.className = 'snippet-card';
 
-      const triggerText = s.trigger_type === 'keyword' ? (s.keyword || 'No keyword') : (s.hotkey || 'No hotkey');
+      const triggerText = (s.trigger_type === 'keyword' && s.keyword) ? s.keyword : 'Quick Insert';
 
       card.innerHTML = `
         <div class="snippet-header">
@@ -95,10 +187,21 @@ document.addEventListener('DOMContentLoaded', async () => {
       // Quick Insert click handler
       card.querySelector('.btn-insert').addEventListener('click', (e) => {
         e.stopPropagation();
+        clearPopupError();
         chrome.runtime.sendMessage({
           action: 'INSERT_INTO_ACTIVE_TAB',
-          snippetText: s.expansion_text
-        }, () => {
+          snippetText: s.expansion_text,
+          snippet: s,
+          read_clipboard: Boolean(s.read_clipboard)
+        }, (response) => {
+          if (chrome.runtime.lastError) {
+            showPopupError(chrome.runtime.lastError.message || 'Unable to insert snippet on this tab.');
+            return;
+          }
+          if (!response || !response.success) {
+            showPopupError((response && response.error) || 'Insertion is not supported on this tab.');
+            return;
+          }
           window.close();
         });
       });
@@ -162,13 +265,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   function openModal(snippet = null) {
+    clearPopupError();
     editingId = snippet ? snippet.id : null;
     modalTitle.textContent = snippet ? 'Edit Snippet' : 'Add New Snippet';
     inputLabel.value = snippet ? snippet.label : '';
-    inputTriggerType.value = snippet ? snippet.trigger_type : 'keyword';
-    inputKeyword.value = snippet ? snippet.keyword : '';
-    inputHotkey.value = snippet ? snippet.hotkey : '';
+    inputTriggerType.value = (snippet && snippet.trigger_type !== 'keyword') ? 'manual' : 'keyword';
+    inputKeyword.value = snippet ? (snippet.keyword || '') : '';
     inputExpansion.value = snippet ? snippet.expansion_text : '';
+    inputClipboard.checked = Boolean(snippet ? snippet.read_clipboard : false);
 
     updateModalFields();
     modalOverlay.classList.add('active');
@@ -180,14 +284,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   inputTriggerType.addEventListener('change', updateModalFields);
+  inputExpansion.addEventListener('input', updateModalFields);
 
   function updateModalFields() {
-    if (inputTriggerType.value === 'keyword') {
-      groupKeyword.style.display = 'flex';
-      groupHotkey.style.display = 'none';
+    groupKeyword.style.display = inputTriggerType.value === 'keyword' ? 'flex' : 'none';
+
+    if (inputExpansion.value.includes('{{clipboard}}')) {
+      groupClipboard.style.display = 'block';
     } else {
-      groupKeyword.style.display = 'none';
-      groupHotkey.style.display = 'flex';
+      groupClipboard.style.display = 'none';
     }
   }
 
@@ -195,10 +300,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   btnSaveModal.addEventListener('click', async () => {
     const label = inputLabel.value.trim();
-    const trigger_type = inputTriggerType.value;
-    const keyword = inputKeyword.value.trim();
-    const hotkey = inputHotkey.value.trim();
+    const trigger_type = inputTriggerType.value === 'keyword' ? 'keyword' : 'manual';
+    const keyword = trigger_type === 'keyword' ? inputKeyword.value.trim() : '';
+    const hotkey = '';
     const expansion_text = inputExpansion.value;
+    const read_clipboard = expansion_text.includes('{{clipboard}}') && inputClipboard.checked;
 
     if (!label) {
       alert('Snippet Label is required.');
@@ -213,6 +319,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
+    if (read_clipboard && chrome.permissions && chrome.permissions.request) {
+      try {
+        await chrome.permissions.request({ permissions: ['clipboardRead'] });
+      } catch (e) {}
+    }
+
     if (editingId) {
       const idx = snippets.findIndex(s => s.id === editingId);
       if (idx !== -1) {
@@ -222,7 +334,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           trigger_type,
           keyword,
           hotkey,
-          expansion_text
+          expansion_text,
+          read_clipboard
         };
       }
     } else {
@@ -233,7 +346,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         keyword,
         hotkey,
         expansion_text,
-        enabled: true
+        enabled: true,
+        read_clipboard
       });
     }
 

@@ -6,13 +6,28 @@ import re
 from pathlib import Path
 from typing import Sequence
 
-from .models import Snippet
+from .models import Snippet, normalize_hotkey
 
 MAX_IMPORT_FILE_SIZE = 2 * 1024 * 1024  # 2MB
 MAX_SNIPPET_COUNT = 1000
 MAX_LABEL_LENGTH = 255
 MAX_KEYWORD_LENGTH = 100
 MAX_EXPANSION_LENGTH = 50_000
+
+
+def _coerce_str(value: object, default: str = "") -> str:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _unquote_yaml_scalar(value: str) -> str:
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1]
+    return text
 
 
 def sanitize_snippet(snippet: Snippet) -> Snippet:
@@ -32,33 +47,54 @@ def parse_espanso_yaml(content: str) -> list[Snippet]:
     # Try PyYAML if installed
     try:
         import yaml
-        data = yaml.safe_load(content)
+    except ImportError:
+        yaml = None  # type: ignore[assignment]
+
+    if yaml is not None:
+        try:
+            data = yaml.safe_load(content)
+        except yaml.YAMLError:
+            data = None
         if isinstance(data, dict):
             matches = data.get("matches", [])
             if isinstance(matches, list):
                 for item in matches:
                     if not isinstance(item, dict):
                         continue
-                    replace_text = item.get("replace") or item.get("form") or ""
-                    label = item.get("label") or ""
-                    
+                    raw_replace = item.get("replace")
+                    if raw_replace is None:
+                        raw_replace = item.get("form")
+                    replace_text = _coerce_str(raw_replace)
+                    label = _coerce_str(item.get("label")).strip()
+
                     # Single trigger
                     trigger = item.get("trigger")
-                    if isinstance(trigger, str) and trigger:
-                        lbl = label or f"Espanso: {trigger}"
-                        snippets.append(Snippet(label=lbl, trigger_type="keyword", keyword=trigger, expansion_text=replace_text))
-                    
+                    if trigger is not None and not isinstance(trigger, (dict, list)):
+                        trg_str = _coerce_str(trigger)
+                        if trg_str:
+                            lbl = label or f"Espanso: {trg_str}"
+                            snippets.append(
+                                Snippet(label=lbl, trigger_type="keyword", keyword=trg_str, expansion_text=replace_text)
+                            )
+
                     # Multiple triggers
                     triggers = item.get("triggers")
                     if isinstance(triggers, list):
                         for trg in triggers:
-                            if isinstance(trg, str) and trg:
-                                lbl = label or f"Espanso: {trg}"
-                                snippets.append(Snippet(label=lbl, trigger_type="keyword", keyword=trg, expansion_text=replace_text))
+                            if trg is not None and not isinstance(trg, (dict, list)):
+                                trg_str = _coerce_str(trg)
+                                if trg_str:
+                                    lbl = label or f"Espanso: {trg_str}"
+                                    snippets.append(
+                                        Snippet(
+                                            label=lbl,
+                                            trigger_type="keyword",
+                                            keyword=trg_str,
+                                            expansion_text=replace_text,
+                                        )
+                                    )
                 if snippets:
                     return snippets
-    except ImportError:
-        pass
 
     # Built-in lightweight fallback parser for Espanso YAML
     current_trigger: str | None = None
@@ -66,7 +102,27 @@ def parse_espanso_yaml(content: str) -> list[Snippet]:
     current_replace: str | None = None
     current_label: str | None = None
 
-    def flush_current():
+    match_indent: int | None = None
+    in_block_replace = False
+    block_style = "|"
+    replace_key_indent = 0
+    block_indent: int | None = None
+    block_lines: list[str] = []
+    in_triggers_list = False
+    triggers_indent = 0
+    skip_section_indent: int | None = None
+
+    def finalize_block_replace() -> None:
+        nonlocal current_replace, in_block_replace, block_indent, block_lines
+        while block_lines and block_lines[-1] == "":
+            block_lines.pop()
+        joiner = " " if block_style.startswith(">") else "\n"
+        current_replace = joiner.join(block_lines)
+        in_block_replace = False
+        block_indent = None
+        block_lines = []
+
+    def flush_current() -> None:
         nonlocal current_trigger, current_triggers, current_replace, current_label
         exp = current_replace or ""
         if current_trigger and exp:
@@ -81,34 +137,94 @@ def parse_espanso_yaml(content: str) -> list[Snippet]:
         current_replace = None
         current_label = None
 
-    lines = content.splitlines()
-    for line in lines:
+    for line in content.splitlines():
+        indent = len(line) - len(line.lstrip(" "))
         stripped = line.strip()
+
+        if in_block_replace:
+            if not stripped:
+                if block_indent is not None:
+                    block_lines.append("")
+                continue
+            if block_indent is None:
+                if indent > replace_key_indent:
+                    block_indent = indent
+                    block_lines.append(line[block_indent:])
+                    continue
+                finalize_block_replace()
+            elif indent >= block_indent:
+                block_lines.append(line[block_indent:])
+                continue
+            else:
+                finalize_block_replace()
+
         if not stripped or stripped.startswith("#"):
             continue
 
-        if stripped.startswith("- "):
+        if skip_section_indent is not None:
+            if indent > skip_section_indent:
+                continue
+            skip_section_indent = None
+
+        if in_triggers_list:
+            if stripped.startswith("- ") and indent >= triggers_indent:
+                trg = _unquote_yaml_scalar(stripped[2:])
+                if trg:
+                    current_triggers.append(trg)
+                continue
+            in_triggers_list = False
+
+        if stripped == "matches:":
+            match_indent = None
+            continue
+
+        on_dash_line = False
+        if stripped.startswith("- ") and (match_indent is None or indent <= match_indent):
             flush_current()
+            match_indent = indent
+            on_dash_line = True
             stripped = stripped[2:].strip()
+
+        effective_indent = indent + 2 if on_dash_line else indent
 
         # Parse key-value pairs
         if ":" in stripped:
-            key, _, val = stripped.partition(":")
+            key, _, raw_val = stripped.partition(":")
             key = key.strip()
-            val = val.strip().strip("'\"")
+            raw_val_stripped = raw_val.strip()
 
+            if key == "vars":
+                skip_section_indent = effective_indent
+                continue
             if key == "trigger":
-                current_trigger = val
+                current_trigger = _unquote_yaml_scalar(raw_val_stripped)
             elif key == "label":
-                current_label = val
-            elif key == "replace":
-                current_replace = val
+                current_label = _unquote_yaml_scalar(raw_val_stripped)
+            elif key in ("replace", "form") and (key == "replace" or current_replace is None):
+                if raw_val_stripped in ("|", "|-", "|+", ">", ">-", ">+"):
+                    in_block_replace = True
+                    block_style = raw_val_stripped
+                    replace_key_indent = effective_indent
+                    block_indent = None
+                    block_lines = []
+                else:
+                    current_replace = _unquote_yaml_scalar(raw_val_stripped)
             elif key == "triggers":
-                # Check for inline list like [":date", ":d"]
-                if val.startswith("[") and val.endswith("]"):
-                    items = [x.strip().strip("'\"") for x in val[1:-1].split(",") if x.strip()]
+                if raw_val_stripped.startswith("[") and raw_val_stripped.endswith("]"):
+                    items = [
+                        _unquote_yaml_scalar(x)
+                        for x in raw_val_stripped[1:-1].split(",")
+                        if _unquote_yaml_scalar(x)
+                    ]
                     current_triggers = items
+                elif not raw_val_stripped:
+                    in_triggers_list = True
+                    triggers_indent = effective_indent
+            elif not raw_val_stripped:
+                skip_section_indent = effective_indent
 
+    if in_block_replace:
+        finalize_block_replace()
     flush_current()
     return snippets
 
@@ -174,6 +290,8 @@ def parse_autohotkey(content: str) -> list[Snippet]:
         hk_match = hotkey_pattern.match(stripped)
         if hk_match:
             hk = _convert_ahk_hotkey(hk_match.group("hk").strip())
+            if not hk:
+                continue
             replace = hk_match.group("replace").strip()
             if replace and replace != "{":
                 snippets.append(Snippet(label=f"AHK: {hk}", trigger_type="hotkey", hotkey=hk, expansion_text=replace))
@@ -189,23 +307,27 @@ def parse_autohotkey(content: str) -> list[Snippet]:
 
 def _convert_ahk_hotkey(ahk_hk: str) -> str:
     """Convert AHK hotkey symbols (^!+a) to FlitKey format (Ctrl+Alt+Shift+A)."""
-    mods = []
-    key = ahk_hk
-    if "^" in key:
-        mods.append("Ctrl")
-        key = key.replace("^", "")
-    if "!" in key:
-        mods.append("Alt")
-        key = key.replace("!", "")
-    if "+" in key:
-        mods.append("Shift")
-        key = key.replace("+", "")
-    if "#" in key:
-        mods.append("Win")
-        key = key.replace("#", "")
-
-    key_clean = key.strip().upper()
-    return "+".join(mods + [key_clean]) if mods else key_clean.title()
+    raw = ahk_hk.strip()
+    if not raw:
+        return ""
+    mod_map = {"^": "Ctrl", "!": "Alt", "+": "Shift", "#": "Win"}
+    ignored_prefixes = {"<", ">", "*", "~", "$"}
+    mods: list[str] = []
+    idx = 0
+    while idx < len(raw) - 1:
+        ch = raw[idx]
+        if ch in mod_map:
+            mods.append(mod_map[ch])
+            idx += 1
+        elif ch in ignored_prefixes:
+            idx += 1
+        else:
+            break
+    key = raw[idx:].strip()
+    if not key:
+        return ""
+    combined = "+".join(mods + [key]) if mods else key
+    return normalize_hotkey(combined)
 
 
 def parse_csv_tsv(content: str, delimiter: str = ",") -> list[Snippet]:
@@ -244,15 +366,37 @@ def parse_json_snippets(content: str) -> list[Snippet]:
         items = data.get("snippets") if isinstance(data, dict) else data
         if isinstance(items, list):
             for item in items[:MAX_SNIPPET_COUNT]:
-                if isinstance(item, dict):
-                    # Check if it's already a FlitKey snippet dict
-                    if "label" in item and ("keyword" in item or "hotkey" in item or "trigger" in item):
-                        kw = str(item.get("keyword") or item.get("trigger") or "")
-                        hk = str(item.get("hotkey") or "")
-                        tt = str(item.get("trigger_type") or ("hotkey" if hk else "keyword"))
-                        exp = str(item.get("expansion_text") or item.get("expansion") or item.get("text") or "")
-                        lbl = str(item.get("label") or f"Import: {kw or hk}")
-                        snippets.append(Snippet(label=lbl, trigger_type=tt, keyword=kw, hotkey=hk, expansion_text=exp))
+                if isinstance(item, dict) and ("keyword" in item or "hotkey" in item or "trigger" in item):
+                    raw_kw = item.get("keyword") if item.get("keyword") is not None else item.get("trigger")
+                    kw = _coerce_str(raw_kw)
+                    hk = _coerce_str(item.get("hotkey"))
+                    if not (kw or hk):
+                        continue
+                    raw_tt = item.get("trigger_type")
+                    if raw_tt in ("keyword", "hotkey"):
+                        tt = raw_tt
+                    else:
+                        tt = "hotkey" if (hk and not kw) else "keyword"
+                    raw_exp = item.get("expansion_text")
+                    if raw_exp is None:
+                        raw_exp = item.get("expansion")
+                    if raw_exp is None:
+                        raw_exp = item.get("text")
+                    exp = _coerce_str(raw_exp)
+                    lbl = _coerce_str(item.get("label")).strip() or f"Import: {kw or hk}"
+                    enabled = bool(item.get("enabled", True))
+                    word_boundary = bool(item.get("word_boundary", False)) if tt == "keyword" else False
+                    snippets.append(
+                        Snippet(
+                            label=lbl,
+                            trigger_type=tt,  # type: ignore[arg-type]
+                            keyword=kw,
+                            hotkey=hk,
+                            expansion_text=exp,
+                            enabled=enabled,
+                            word_boundary=word_boundary,
+                        )
+                    )
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
     return snippets

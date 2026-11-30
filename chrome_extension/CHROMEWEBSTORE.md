@@ -28,8 +28,8 @@
 | `activeTab` | Required to insert snippet text into the currently active tab when selected from popup or quick insert picker. |
 | `scripting` | Required to execute text replacement logic on web elements. |
 | `contextMenus` | Required to add the "FlitKey Snippets" menu items when right-clicking on editable web elements. |
-| `clipboardRead` | Required to render the `{{clipboard}}` dynamic placeholder tag in snippet expansions. |
-| `host_permissions` (`<all_urls>`) | Required to enable real-time keyword detection and auto-expansion across web input fields and text areas on all websites. |
+| `clipboardRead` *(optional)* | Requested only when the user enables clipboard reading on a snippet to render `{{clipboard}}`. |
+| `optional_host_permissions` (`http://*/*`, `https://*/*`) & content scripts | Required to enable real-time keyword detection and auto-expansion across web input fields and text areas on user-permitted sites (excluding sensitive login/banking domains by default). |
 
 ---
 

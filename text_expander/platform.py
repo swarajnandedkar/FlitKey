@@ -62,21 +62,21 @@ def windows_launcher_command(start_minimized: bool = False) -> str:
 
 def desktop_entry_content(start_minimized: bool = False) -> str:
     icon_path = app_root() / "assets" / ICON_FILE
-    return "\n".join(
-        [
-            "[Desktop Entry]",
-            "Type=Application",
-            f"Name={APP_NAME}",
-            "Comment=Fast snippets and text expansion for Linux desktops",
-            f"Exec={launcher_command(start_minimized=start_minimized)}",
-            f"Icon={icon_path}",
-            "Terminal=false",
-            "Categories=Utility;",
-            "StartupNotify=true",
-            "X-GNOME-Autostart-enabled=true",
-            "",
-        ]
-    )
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={APP_NAME}",
+        "Comment=Fast snippets and text expansion for Linux desktops",
+        f"Exec={launcher_command(start_minimized=start_minimized)}",
+        f"Icon={icon_path}",
+        "Terminal=false",
+        "Categories=Utility;",
+        "StartupNotify=true",
+    ]
+    if start_minimized:
+        lines.append("X-GNOME-Autostart-enabled=true")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def desktop_entry_path() -> Path:
@@ -87,9 +87,16 @@ def autostart_entry_path() -> Path:
     return Path.home() / ".config" / "autostart" / f"{APP_ID}.desktop"
 
 
+def _is_system_package_install() -> bool:
+    system_desktop = Path("/usr/share/applications") / f"{APP_ID}.desktop"
+    return app_root() == Path(f"/opt/{APP_ID}") and system_desktop.exists()
+
+
 def install_launcher() -> Path | None:
     """Install a source-tree launcher where the platform uses desktop entries."""
     if not is_linux():
+        return None
+    if _is_system_package_install():
         return None
     target = desktop_entry_path()
     target.parent.mkdir(parents=True, exist_ok=True)

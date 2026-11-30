@@ -14,6 +14,7 @@ class RuntimeBackend(QObject):
     # snippet has {{field}}/{{choice}} placeholders: the controller prompts on the
     # main thread and then calls inject_text(values=...) itself.
     fill_requested = pyqtSignal(str, bool)
+    pause_toggled = pyqtSignal(bool)
 
     def __init__(self, capability_report: CapabilityReport):
         super().__init__()
@@ -24,6 +25,34 @@ class RuntimeBackend(QObject):
         # handling nests calls (e.g. _expand_keyword -> inject_text).
         self._state_lock = threading.RLock()
         self._paused = False
+        self._pause_hotkey = "Ctrl+Alt+P"
+        self._excluded_apps: list[str] = []
+
+    def set_pause_hotkey(self, hotkey: str) -> None:
+        with self._state_lock:
+            self._pause_hotkey = hotkey.strip()
+
+    def toggle_pause(self) -> bool:
+        with self._state_lock:
+            self._paused = not self._paused
+            current_state = self._paused
+        state = "Paused (Credential mode)" if current_state else "Running"
+        self.status_changed.emit(state)
+        self.pause_toggled.emit(current_state)
+        return current_state
+
+    def set_excluded_apps(self, apps: list[str]) -> None:
+        with self._state_lock:
+            self._excluded_apps = [a.lower().strip() for a in apps if a.strip()]
+
+    def is_app_excluded(self, app_name: str) -> bool:
+        if not app_name:
+            return False
+        with self._state_lock:
+            if not self._excluded_apps:
+                return False
+            app_lower = app_name.lower()
+            return any(excluded in app_lower for excluded in self._excluded_apps)
 
     def start(self, snippets: list[Snippet], case_sensitive: bool) -> None:
         raise NotImplementedError

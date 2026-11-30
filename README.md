@@ -36,7 +36,7 @@
 | **GUI Framework** | PyQt6 |
 | **Compatible Platforms** | Linux (X11 & Wayland) and Windows 10/11 (64-bit) |
 | **Supported Displays / Backends** | X11 (`xinput`/`xdotool`), Wayland (`wtype`/`ydotool`, clipboard fallback), Windows (`SetWindowsHookEx`/`SendInput`) |
-| **Dependencies** | `python3-pyqt6`, `xdotool`, `xinput`, `x11-xserver-utils`, `xclip` (Linux X11) |
+| **Dependencies** | `python3-pyqt6`, `xdotool`, `xinput`, `x11-xserver-utils`, `x11-utils`, `xclip` (Linux X11) |
 | **Configuration Path** | `~/.config/flitkey/config.json` (Linux) / `%APPDATA%\flitkey\config.json` (Windows) |
 | **License** | [MIT License](LICENSE) |
 | **Current Version** | `0.6.1` |
@@ -74,7 +74,7 @@ FlitKey automatically probes your current desktop session and selects the approp
 | Feature / Session | X11 Desktop | Wayland Desktop | Windows (10/11) | Browser Extension | Technical Mechanism |
 | --- | --- | --- | --- | --- | --- |
 | **Typed Keyword Expansion** | ✅ Yes | ❌ Needs an X11 session | ✅ Yes | ✅ Web Inputs | `xinput test-xi2` (Linux) / `SetWindowsHookEx` (Windows) / DOM events |
-| **Global Hotkeys** | ✅ Yes | ⚠️ Via desktop shortcut → `flitkey --picker` | ✅ Yes | ❌ Browser-only | `xdotool` (Linux) / Windows Key Hooks |
+| **Global Hotkeys** | ✅ Yes | ⚠️ Via desktop shortcut → `flitkey --picker` | ✅ Yes | ❌ Popup shortcut (`Ctrl+Shift+K`) | `xdotool` (Linux) / Windows Key Hooks |
 | **Searchable Quick Insert** | ✅ Yes | ✅ Types via `wtype`/`ydotool`, else clipboard | ✅ Yes | ✅ Extension Popup | Pastes text or copies to clipboard via `QClipboard` / `SendInput` |
 | **System Tray Controls** | ✅ Yes | ✅ Yes | ✅ Yes | ❌ N/A | PyQt6 `QSystemTrayIcon` |
 | **Autostart at Login** | ✅ Yes | ✅ Yes | ✅ Yes | ❌ N/A | XDG Autostart `.desktop` entry (Linux) / Windows Registry |
@@ -114,7 +114,7 @@ FlitKey automatically probes your current desktop session and selects the approp
 2. **Linux prerequisites (Ubuntu/Debian):**
    ```bash
    sudo apt update
-   sudo apt install python3 python3-pyqt6 xdotool xinput x11-xserver-utils xclip
+   sudo apt install python3 python3-pyqt6 xdotool xinput x11-xserver-utils x11-utils xclip
    ```
 
 3. **Windows prerequisites:**
@@ -131,6 +131,7 @@ FlitKey automatically probes your current desktop session and selects the approp
    ```bash
    python3 run.py --minimized
    ```
+   When **Start minimized to tray** is enabled in Preferences and a system tray is available, launching FlitKey normally also starts minimized. On desktops without a system tray (such as default GNOME without an AppIndicator extension), FlitKey keeps data export/import/deletion and Quit accessible from the main window's **File** and **Data** menus and exits cleanly when closed.
    While FlitKey is running, `python3 run.py --picker` (or `flitkey --picker` from the package) opens Quick Insert in the running instance — bind it to a desktop keyboard shortcut. Launching without flags brings the main window to the front.
 
 6. **Create a local Linux desktop launcher shortcut:**
@@ -251,15 +252,18 @@ FlitKey runs **100% locally and offline**. It has no servers, no cloud accounts,
 │   ├── branding.py          # App version, naming, and identity constants
 │   ├── config.py            # Local JSON storage & migration engine
 │   ├── importers.py         # Multi-format snippet importer (Espanso, AHK, CSV, JSON)
+│   ├── ipc.py               # Single-instance local socket IPC (--picker / --show)
 │   ├── models.py            # Snippet, settings, and capability data models
 │   ├── packs.py             # Expansion pack listing, loading, and merging
 │   ├── packs/               # Built-in expansion pack JSON files
 │   ├── placeholders.py      # Dynamic placeholder parsing engine
 │   ├── platform.py          # Desktop environment detection & autostart helpers
+│   ├── security.py          # Atomic config writes & POSIX/Windows ACL helpers
+│   ├── single_instance.py   # Cross-platform single-instance lock & Win32 mutex
 │   ├── theme.py             # Clean modern UI styling guidelines
-│   ├── gui/                 # PyQt6 windows, dialogs, and picker components
+│   ├── gui/                 # PyQt6 windows, dialogs, excluded apps, fill & picker UI
 │   └── runtime/             # Platform runtime backends (X11, Wayland, Windows)
-├── tests/                   # Automated unit test suite
+├── tests/                   # Automated Python & Chrome Extension test suites
 ├── build_deb.py             # Debian package builder
 ├── build_windows.py         # Windows 64-bit installer builder
 ├── requirements-windows.txt # Windows dependencies
@@ -273,14 +277,23 @@ You can run the full test suite with an offscreen Qt platform so no display serv
 python3 -m venv .venv
 .venv/bin/pip install "PyQt6>=6.6,<7"
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests
+node tests/test_chrome_extension.js
 ```
 
 ---
 
 ## Security and Privacy <a id="security-and-privacy"></a>
 
-FlitKey is committed to local-first privacy. It does not monitor, collect, or transmit any typed keystrokes, clipboard data, or snippet contents. For detailed disclosures, see:
-* [PRIVACY.md](PRIVACY.md) — Local data handling notice
+FlitKey is engineered with defense-in-depth, local-first privacy safeguards:
+* **Ephemeral In-Memory Buffers**: No keystroke logging or historical persistence. The short matching buffer (max 100 characters) is immediately cleared on navigation keys, mouse clicks, and focus changes.
+* **Sensitive Context Detection**: On Windows, edit controls are tested for password flags (`EM_GETPASSWORDCHAR`/`ES_PASSWORD`) and secure desktops (`OpenInputDesktop`); on Linux (X11), authentication tools (`pinentry`, `polkit`, password managers) are automatically excluded.
+* **Global Credential Pause Hotkey (`Ctrl+Alt+P`)**: Instantly suspend all keyboard interception across the system before entering passwords or MFA codes.
+* **Default Excluded Applications**: Pre-configured exclusions for password managers, authentication dialogs, remote desktop sessions, and administrative terminals, with 1-click restore to secure defaults.
+* **Hardened Browser Extension**: Blocks password inputs, sensitive autocomplete values, respects HTML `maxlength` without bypasses, restricts domain access, and disables clipboard expansion by default.
+* **Encrypted / Restricted Local Storage**: Strict POSIX permissions (`0700`/`0600`) and explicit Windows user-only DACLs (`icacls`) protect configurations at rest.
+
+For complete disclosures, see:
+* [PRIVACY.md](PRIVACY.md) — Local data handling notice and threat model
 * [SECURITY.md](SECURITY.md) — Security policy and vulnerability disclosure
 
 ---

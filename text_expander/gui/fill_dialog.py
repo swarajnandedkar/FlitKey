@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QIcon
+from PyQt6.QtGui import QIcon, QShowEvent
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -71,6 +71,11 @@ class FillDialog(QDialog):
             first.setFocus()
             if isinstance(first, QLineEdit):
                 first.selectAll()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self.raise_()
+        self.activateWindow()
 
     def values(self) -> dict[str, str]:
         return {

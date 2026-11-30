@@ -62,12 +62,59 @@ class TestExpansionPacks(unittest.TestCase):
         self.assertEqual(len(merged), len(existing) + len(new_snippets) - 1)
         self.assertEqual(merged[0].expansion_text, "custom commit")
 
+    def test_merge_snippets_deduplication_normalized_hotkeys(self):
+        existing = [
+            Snippet(label="Terminal", trigger_type="hotkey", hotkey="ctrl+alt+t", expansion_text="terminal 1")
+        ]
+        new_snippets = [
+            Snippet(label="Open Terminal", trigger_type="hotkey", hotkey="Control + Alt + T", expansion_text="terminal 2")
+        ]
+        merged, added_count = merge_pack_snippets(existing, new_snippets)
+        self.assertEqual(added_count, 0)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].expansion_text, "terminal 1")
+
     def test_pack_snippets_carry_provenance_and_round_trip(self):
         snippets = load_pack_snippets(get_builtin_packs_dir() / "developer.json", target_platform="all")
         self.assertTrue(all(s.pack_id == "developer" for s in snippets))
         restored = Snippet.from_dict(snippets[0].to_dict())
         self.assertEqual(restored.pack_id, "developer")
         self.assertEqual(Snippet.from_dict({"label": "mine", "expansion_text": "x"}).pack_id, "")
+
+    def test_load_pack_snippets_coerces_non_strings_and_preserves_word_boundary(self):
+        import json
+        import tempfile
+
+        payload = {
+            "pack_id": "custom",
+            "snippets": [
+                {
+                    "platform": None,
+                    "label": 123,
+                    "keyword": 456,
+                    "trigger_type": "bogus",
+                    "expansion_text": 789,
+                    "word_boundary": True,
+                    "enabled": False,
+                }
+            ],
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            json.dump(payload, handle)
+            path = Path(handle.name)
+        try:
+            snippets = load_pack_snippets(path, target_platform="all")
+        finally:
+            if path.exists():
+                path.unlink()
+
+        self.assertEqual(len(snippets), 1)
+        self.assertEqual(snippets[0].label, "123")
+        self.assertEqual(snippets[0].keyword, "456")
+        self.assertEqual(snippets[0].expansion_text, "789")
+        self.assertEqual(snippets[0].trigger_type, "keyword")
+        self.assertTrue(snippets[0].word_boundary)
+        self.assertFalse(snippets[0].enabled)
 
 
 if __name__ == "__main__":

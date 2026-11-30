@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .config import app_config_dir
-from .models import Snippet
+from .models import Snippet, normalize_hotkey
 
 
 @dataclass
@@ -30,6 +30,14 @@ def get_user_packs_dir() -> Path:
     return user_packs
 
 
+def _coerce_str(value: object, default: str = "") -> str:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
 def list_available_packs() -> list[PackMetadata]:
     """Scan built-in and user pack directories for expansion pack JSON files."""
     packs: list[PackMetadata] = []
@@ -42,8 +50,8 @@ def list_available_packs() -> list[PackMetadata]:
         for json_file in sorted(pdir.glob("*.json")):
             try:
                 data = json.loads(json_file.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and "pack_id" in data and "snippets" in data:
-                    pid = data["pack_id"]
+                if isinstance(data, dict) and data.get("pack_id") and "snippets" in data:
+                    pid = _coerce_str(data["pack_id"])
                     if pid in seen_ids:
                         continue
                     seen_ids.add(pid)
@@ -51,9 +59,9 @@ def list_available_packs() -> list[PackMetadata]:
                     packs.append(
                         PackMetadata(
                             pack_id=pid,
-                            name=data.get("name", pid.title()),
-                            description=data.get("description", ""),
-                            version=data.get("version", "1.0.0"),
+                            name=_coerce_str(data.get("name")) or pid.title(),
+                            description=_coerce_str(data.get("description")),
+                            version=_coerce_str(data.get("version")) or "1.0.0",
                             snippet_count=len(snippets_list) if isinstance(snippets_list, list) else 0,
                             file_path=json_file,
                         )
@@ -72,10 +80,12 @@ def load_pack_snippets(file_path: Path, target_platform: str | None = None) -> l
     except (json.JSONDecodeError, OSError):
         return snippets
 
+    if not isinstance(data, dict):
+        return snippets
     raw_snippets = data.get("snippets", [])
     if not isinstance(raw_snippets, list):
         return snippets
-    pack_id = str(data.get("pack_id") or "")
+    pack_id = _coerce_str(data.get("pack_id"))
 
     # Resolve platform query string
     current_os = target_platform or sys.platform
@@ -89,27 +99,30 @@ def load_pack_snippets(file_path: Path, target_platform: str | None = None) -> l
     for item in raw_snippets:
         if not isinstance(item, dict):
             continue
-        platform = item.get("platform", "all").lower()
+        platform = _coerce_str(item.get("platform"), "all").strip().lower() or "all"
         if platform != "all" and current_os_key != "all" and platform != current_os_key:
             continue
 
-        label = item.get("label", "").strip()
-        kw = item.get("keyword", "").strip()
-        hk = item.get("hotkey", "").strip()
-        tt = item.get("trigger_type", "keyword")
-        exp = item.get("expansion_text", "")
+        label = _coerce_str(item.get("label")).strip()
+        kw = _coerce_str(item.get("keyword")).strip()
+        hk = _coerce_str(item.get("hotkey")).strip()
+        raw_tt = item.get("trigger_type", "keyword")
+        tt = raw_tt if raw_tt in ("keyword", "hotkey") else ("hotkey" if hk and not kw else "keyword")
+        exp = _coerce_str(item.get("expansion_text"))
         enabled = bool(item.get("enabled", True))
+        word_boundary = bool(item.get("word_boundary", False)) if tt == "keyword" else False
 
         if label and (kw or hk) and exp:
             snippets.append(
                 Snippet(
                     label=label,
-                    trigger_type=tt,
+                    trigger_type=tt,  # type: ignore[arg-type]
                     keyword=kw,
                     hotkey=hk,
                     expansion_text=exp,
                     enabled=enabled,
                     pack_id=pack_id,
+                    word_boundary=word_boundary,
                 )
             )
 
@@ -121,7 +134,7 @@ def merge_pack_snippets(
 ) -> tuple[list[Snippet], int]:
     """Merge new snippets into existing snippets, preventing duplicate triggers."""
     existing_triggers = {
-        (s.trigger_type, s.keyword.lower() if s.trigger_type == "keyword" else s.hotkey.lower())
+        (s.trigger_type, s.keyword.lower() if s.trigger_type == "keyword" else normalize_hotkey(s.hotkey))
         for s in current_snippets
     }
 
@@ -129,7 +142,7 @@ def merge_pack_snippets(
     added_count = 0
 
     for snippet in new_snippets:
-        trg_val = snippet.keyword.lower() if snippet.trigger_type == "keyword" else snippet.hotkey.lower()
+        trg_val = snippet.keyword.lower() if snippet.trigger_type == "keyword" else normalize_hotkey(snippet.hotkey)
         trg_key = (snippet.trigger_type, trg_val)
         if trg_key not in existing_triggers:
             existing_triggers.add(trg_key)

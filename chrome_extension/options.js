@@ -18,16 +18,21 @@ document.addEventListener('DOMContentLoaded', async () => {
   const chkCaseSensitive = document.getElementById('chk-case-sensitive');
   const chkShowToast = document.getElementById('chk-show-toast');
   const chkPaused = document.getElementById('chk-paused');
+  const chkConfirmClipboard = document.getElementById('chk-confirm-clipboard');
+  const selectSiteMode = document.getElementById('select-site-mode');
+  const inputNewDomain = document.getElementById('input-new-domain');
+  const btnAddDomain = document.getElementById('btn-add-domain');
+  const domainsList = document.getElementById('domains-list');
 
   const modalOverlay = document.getElementById('modal-overlay');
   const modalTitle = document.getElementById('modal-title');
   const inputLabel = document.getElementById('input-label');
   const inputTriggerType = document.getElementById('input-trigger-type');
   const inputKeyword = document.getElementById('input-keyword');
-  const inputHotkey = document.getElementById('input-hotkey');
   const inputExpansion = document.getElementById('input-expansion');
   const groupKeyword = document.getElementById('group-keyword');
-  const groupHotkey = document.getElementById('group-hotkey');
+  const groupClipboard = document.getElementById('group-clipboard');
+  const inputClipboard = document.getElementById('input-clipboard');
   const btnSaveModal = document.getElementById('btn-save-modal');
   const btnCancelModal = document.getElementById('btn-cancel-modal');
 
@@ -39,8 +44,56 @@ document.addEventListener('DOMContentLoaded', async () => {
     chkCaseSensitive.checked = !!settings.case_sensitive;
     chkShowToast.checked = settings.show_toast !== false;
     chkPaused.checked = !!settings.paused;
+    chkConfirmClipboard.checked = settings.confirm_clipboard !== false;
+    selectSiteMode.value = settings.site_mode || 'denylist';
 
+    renderDomainsList();
     renderTable();
+  }
+
+  function getDenylistDomains() {
+    if (settings.disabled_domains_customized) {
+      return [...(settings.disabled_domains || [])];
+    }
+    return Array.from(new Set([
+      ...(settings.disabled_domains || []),
+      ...FlitKeyStorage.DEFAULT_SENSITIVE_DOMAINS
+    ]));
+  }
+
+  function renderDomainsList() {
+    domainsList.innerHTML = '';
+    const isAllowlist = selectSiteMode.value === 'allowlist';
+    const currentList = isAllowlist
+      ? (settings.enabled_domains || [])
+      : getDenylistDomains();
+
+    if (!currentList || currentList.length === 0) {
+      domainsList.innerHTML = `<span style="color: var(--text-muted); font-size: 11px;">No domains currently configured.</span>`;
+      return;
+    }
+
+    currentList.forEach(domain => {
+      const item = document.createElement('div');
+      item.style.cssText = 'display: flex; align-items: center; justify-content: space-between; padding: 2px 4px;';
+      item.innerHTML = `
+        <span style="font-family: monospace; font-size: 11px;">${escapeHtml(domain)}</span>
+        <button class="btn btn-sm btn-del-domain" style="padding: 1px 6px; font-size: 10px; color: #ef4444;">Remove</button>
+      `;
+
+      item.querySelector('.btn-del-domain').addEventListener('click', async () => {
+        if (isAllowlist) {
+          settings.enabled_domains = (settings.enabled_domains || []).filter(d => d !== domain);
+        } else {
+          settings.disabled_domains = getDenylistDomains().filter(d => d !== domain);
+          settings.disabled_domains_customized = true;
+        }
+        await saveSettings();
+        renderDomainsList();
+      });
+
+      domainsList.appendChild(item);
+    });
   }
 
   function renderTable() {
@@ -69,7 +122,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     filtered.forEach(s => {
       const tr = document.createElement('tr');
-      const triggerDisplay = s.trigger_type === 'keyword' ? (s.keyword || 'None') : (s.hotkey || 'None');
+      const triggerDisplay = (s.trigger_type === 'keyword' && s.keyword) ? s.keyword : 'Quick Insert';
 
       tr.innerHTML = `
         <td><strong>${escapeHtml(s.label)}</strong></td>
@@ -135,6 +188,47 @@ document.addEventListener('DOMContentLoaded', async () => {
     saveSettings();
   });
 
+  chkConfirmClipboard.addEventListener('change', () => {
+    settings.confirm_clipboard = chkConfirmClipboard.checked;
+    saveSettings();
+  });
+
+  selectSiteMode.addEventListener('change', () => {
+    settings.site_mode = selectSiteMode.value;
+    saveSettings();
+    renderDomainsList();
+  });
+
+  btnAddDomain.addEventListener('click', async () => {
+    const val = inputNewDomain.value.trim().toLowerCase();
+    if (!val) return;
+    const isAllowlist = selectSiteMode.value === 'allowlist';
+    if (isAllowlist) {
+      settings.enabled_domains = settings.enabled_domains || [];
+      if (!settings.enabled_domains.includes(val)) {
+        settings.enabled_domains.push(val);
+      }
+      settings.disabled_domains = (settings.disabled_domains || []).filter(d => d !== val);
+    } else {
+      const list = getDenylistDomains();
+      if (!list.includes(val)) {
+        list.push(val);
+      }
+      settings.disabled_domains = list;
+      settings.disabled_domains_customized = true;
+      settings.enabled_domains = (settings.enabled_domains || []).filter(d => d !== val);
+    }
+    inputNewDomain.value = '';
+    await saveSettings();
+    renderDomainsList();
+  });
+
+  inputNewDomain.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      btnAddDomain.click();
+    }
+  });
+
   searchInput.addEventListener('input', renderTable);
 
   // Export JSON
@@ -195,10 +289,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     editingId = snippet ? snippet.id : null;
     modalTitle.textContent = snippet ? 'Edit Snippet' : 'Add New Snippet';
     inputLabel.value = snippet ? snippet.label : '';
-    inputTriggerType.value = snippet ? snippet.trigger_type : 'keyword';
-    inputKeyword.value = snippet ? snippet.keyword : '';
-    inputHotkey.value = snippet ? snippet.hotkey : '';
+    inputTriggerType.value = (snippet && snippet.trigger_type !== 'keyword') ? 'manual' : 'keyword';
+    inputKeyword.value = snippet ? (snippet.keyword || '') : '';
     inputExpansion.value = snippet ? snippet.expansion_text : '';
+    inputClipboard.checked = Boolean(snippet ? snippet.read_clipboard : false);
 
     updateModalFields();
     modalOverlay.classList.add('active');
@@ -210,14 +304,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   inputTriggerType.addEventListener('change', updateModalFields);
+  inputExpansion.addEventListener('input', updateModalFields);
 
   function updateModalFields() {
-    if (inputTriggerType.value === 'keyword') {
-      groupKeyword.style.display = 'flex';
-      groupHotkey.style.display = 'none';
+    groupKeyword.style.display = inputTriggerType.value === 'keyword' ? 'flex' : 'none';
+
+    if (inputExpansion.value.includes('{{clipboard}}')) {
+      groupClipboard.style.display = 'block';
     } else {
-      groupKeyword.style.display = 'none';
-      groupHotkey.style.display = 'flex';
+      groupClipboard.style.display = 'none';
     }
   }
 
@@ -225,10 +320,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   btnSaveModal.addEventListener('click', async () => {
     const label = inputLabel.value.trim();
-    const trigger_type = inputTriggerType.value;
-    const keyword = inputKeyword.value.trim();
-    const hotkey = inputHotkey.value.trim();
+    const trigger_type = inputTriggerType.value === 'keyword' ? 'keyword' : 'manual';
+    const keyword = trigger_type === 'keyword' ? inputKeyword.value.trim() : '';
+    const hotkey = '';
     const expansion_text = inputExpansion.value;
+    const read_clipboard = expansion_text.includes('{{clipboard}}') && inputClipboard.checked;
 
     if (!label) {
       alert('Snippet Label is required.');
@@ -243,6 +339,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
+    if (read_clipboard && chrome.permissions && chrome.permissions.request) {
+      try {
+        await chrome.permissions.request({ permissions: ['clipboardRead'] });
+      } catch (e) {}
+    }
+
     if (editingId) {
       const idx = snippets.findIndex(s => s.id === editingId);
       if (idx !== -1) {
@@ -252,7 +354,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           trigger_type,
           keyword,
           hotkey,
-          expansion_text
+          expansion_text,
+          read_clipboard
         };
       }
     } else {
@@ -263,7 +366,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         keyword,
         hotkey,
         expansion_text,
-        enabled: true
+        enabled: true,
+        read_clipboard
       });
     }
 

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from PyQt6.QtWidgets import QApplication
 
 from text_expander import ipc
+from text_expander.runtime.factory import create_backend
 from text_expander.runtime.wayland_backend import WaylandBackend
 
 app = QApplication.instance() or QApplication(["-platform", "offscreen"])
@@ -40,8 +41,31 @@ class WaylandBackendTests(unittest.TestCase):
             backend = WaylandBackend()
         with patch("text_expander.runtime.wayland_backend.subprocess.run") as run:
             backend.inject_text("ab{{cursor}}cd")
-        self.assertEqual(run.call_args_list[0].args[0], ["ydotool", "type", "--", "abcd"])
+        self.assertEqual(run.call_args_list[0].args[0], ["ydotool", "type", "--file", "-"])
+        self.assertEqual(run.call_args_list[0].kwargs["input"], "abcd")
         self.assertEqual(run.call_args_list[1].args[0], ["ydotool", "key", "105:1", "105:0", "105:1", "105:0"])
+
+    def test_wayland_normalizes_crlf_strips_extra_cursors_and_silences_output(self) -> None:
+        import subprocess
+
+        with patch("text_expander.runtime.wayland_backend.probe_binary", side_effect=lambda n: n == "ydotool"):
+            backend = WaylandBackend()
+        with patch("text_expander.runtime.wayland_backend.subprocess.run") as run:
+            ok = backend.inject_text("a\r\n{{cursor}}b\r\n{{cursor}}c")
+        self.assertTrue(ok)
+        self.assertEqual(run.call_args_list[0].kwargs["input"], "a\nb\nc")
+        self.assertEqual(run.call_args_list[0].kwargs["stdout"], subprocess.DEVNULL)
+        self.assertEqual(run.call_args_list[0].kwargs["stderr"], subprocess.DEVNULL)
+        # after first cursor: "b\nc" -> len 3 -> 6 key events (press+release * 3)
+        self.assertEqual(len(run.call_args_list[1].args[0]), 2 + 6)
+
+    def test_factory_reports_non_wayland_unknown_session_cleanly(self) -> None:
+        with patch("text_expander.runtime.factory.detect_session_type", return_value="tty"):
+            with patch("text_expander.runtime.wayland_backend.probe_binary", return_value=False):
+                backend = create_backend()
+        self.assertIsInstance(backend, WaylandBackend)
+        self.assertEqual(backend.capability_report.session_type, "tty")
+        self.assertIn("tty", backend.capability_report.status_message)
 
 
 class IpcTests(unittest.TestCase):

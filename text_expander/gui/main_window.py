@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QCloseEvent
+from PyQt6.QtGui import QAction, QCloseEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -50,12 +51,19 @@ class MainWindow(QMainWindow):
     notify_toggled = pyqtSignal(bool)
     picker_requested = pyqtSignal()
     remove_pack_requested = pyqtSignal(str)
+    excluded_apps_requested = pyqtSignal()
+    export_data_requested = pyqtSignal()
+    import_backup_requested = pyqtSignal()
+    delete_all_data_requested = pyqtSignal()
+    quit_requested = pyqtSignal()
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.resize(960, 640)
         self.setMinimumSize(760, 520)
+        self._minimize_on_close = QSystemTrayIcon.isSystemTrayAvailable()
+        self._build_menu_bar()
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -68,6 +76,32 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
     # ---- Layout builders -------------------------------------------------
+
+    def _build_menu_bar(self) -> None:
+        menu_bar = self.menuBar()
+        file_menu = menu_bar.addMenu("File")
+        picker_action = QAction("Quick Insert", self)
+        picker_action.triggered.connect(self.picker_requested.emit)
+        excluded_action = QAction("Excluded Apps…", self)
+        excluded_action.triggered.connect(self.excluded_apps_requested.emit)
+        quit_action = QAction("Quit", self)
+        quit_action.triggered.connect(self.quit_requested.emit)
+        file_menu.addAction(picker_action)
+        file_menu.addAction(excluded_action)
+        file_menu.addSeparator()
+        file_menu.addAction(quit_action)
+
+        data_menu = menu_bar.addMenu("Data")
+        export_action = QAction("Export Data…", self)
+        export_action.triggered.connect(self.export_data_requested.emit)
+        import_backup_action = QAction("Import Backup…", self)
+        import_backup_action.triggered.connect(self.import_backup_requested.emit)
+        delete_data_action = QAction("Delete All Data…", self)
+        delete_data_action.triggered.connect(self.delete_all_data_requested.emit)
+        data_menu.addAction(export_action)
+        data_menu.addAction(import_backup_action)
+        data_menu.addSeparator()
+        data_menu.addAction(delete_data_action)
 
     def _build_header(self) -> QVBoxLayout:
         title = QLabel(APP_NAME)
@@ -184,6 +218,7 @@ class MainWindow(QMainWindow):
 
     def _build_footer(self) -> QWidget:
         self.pause_checkbox = QCheckBox("Pause expansion")
+        self.pause_checkbox.setToolTip("Pause expansion globally. Useful when entering credentials or sensitive data.")
         self.autostart_checkbox = QCheckBox("Launch at login")
         self.start_minimized_checkbox = QCheckBox("Start minimized to tray")
         self.case_sensitive_checkbox = QCheckBox("Case sensitive keywords")
@@ -203,12 +238,16 @@ class MainWindow(QMainWindow):
         settings_grid.addWidget(self.notify_checkbox, 2, 0)
         settings_grid.setColumnStretch(2, 1)
 
+        self.excluded_apps_button = QPushButton("Excluded Apps…")
+        self.excluded_apps_button.clicked.connect(self.excluded_apps_requested.emit)
+
         settings_card = _card()
         settings_layout = QVBoxLayout(settings_card)
         settings_layout.setContentsMargins(14, 12, 14, 12)
         settings_layout.setSpacing(10)
         settings_layout.addWidget(_section_title("Preferences"))
         settings_layout.addLayout(settings_grid)
+        settings_layout.addWidget(self.excluded_apps_button)
         settings_layout.addStretch(1)
 
         self.status_label = QLabel()
@@ -304,6 +343,16 @@ class MainWindow(QMainWindow):
         self._stats_suffix = f" · {uses:,} uses · ~{saved:,} keystrokes saved" if uses else ""
         self._filter_snippets()
 
+    def update_snippet_usage(self, snippet_id: str, use_count: int, snippets: list[Snippet]) -> None:
+        """Update usage stats in-place without rebuilding the table or dropping selection."""
+        uses, saved = usage_stats(snippets)
+        self._stats_suffix = f" · {uses:,} uses · ~{saved:,} keystrokes saved" if uses else ""
+        query = self.search_input.text().strip().lower()
+        pack = self.pack_filter.currentData()
+        if not query and pack is None:
+            total = self.snippet_table.rowCount()
+            self.count_label.setText(f"{total} snippet{'' if total == 1 else 's'}{self._stats_suffix}")
+
     def _rebuild_pack_filter(self, pack_ids: list[str]) -> None:
         selected = self.pack_filter.currentData()
         self.pack_filter.blockSignals(True)
@@ -348,6 +397,8 @@ class MainWindow(QMainWindow):
         self.start_minimized_checkbox.blockSignals(True)
         self.case_sensitive_checkbox.blockSignals(True)
         self.notify_checkbox.blockSignals(True)
+        hotkey_hint = f" ({settings.pause_hotkey})" if settings.pause_hotkey else ""
+        self.pause_checkbox.setText(f"Pause expansion{hotkey_hint}")
         self.pause_checkbox.setChecked(settings.paused)
         self.autostart_checkbox.setChecked(settings.autostart)
         self.start_minimized_checkbox.setChecked(settings.start_minimized)
@@ -359,7 +410,11 @@ class MainWindow(QMainWindow):
         self.case_sensitive_checkbox.blockSignals(False)
         self.notify_checkbox.blockSignals(False)
 
+    def set_minimize_on_close(self, enabled: bool) -> None:
+        self._minimize_on_close = enabled
+
     def update_capabilities(self, report: CapabilityReport) -> None:
+        self._minimize_on_close = report.tray_supported
         self.status_label.setText(report.status_message)
         values = {
             "Session": report.session_type,
@@ -381,5 +436,9 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Yes
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        event.ignore()
-        self.hide()
+        if self._minimize_on_close:
+            event.ignore()
+            self.hide()
+        else:
+            event.accept()
+            self.quit_requested.emit()

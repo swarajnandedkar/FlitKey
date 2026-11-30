@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import getpass
 import os
 from pathlib import Path
 from typing import Callable
@@ -7,6 +8,7 @@ from typing import Callable
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
 from .branding import APP_ID
+from .security import ensure_private_directory
 
 COMMANDS = frozenset({"picker", "show"})
 
@@ -16,11 +18,14 @@ def socket_name() -> str:
     if runtime_dir:
         # Same private directory as the single-instance lock, rather than Qt's /tmp default.
         return str(Path(runtime_dir) / APP_ID / "ipc.sock")
-    return f"{APP_ID}-{os.getuid() if hasattr(os, 'getuid') else os.getlogin()}"
+    return f"{APP_ID}-{os.getuid() if hasattr(os, 'getuid') else getpass.getuser()}"
 
 
 def serve(name: str, on_command: Callable[[str], None]) -> QLocalServer | None:
     """Listen for one-word commands from later `flitkey` invocations."""
+    parent = Path(name).parent
+    if parent != Path("."):
+        ensure_private_directory(parent)
     QLocalServer.removeServer(name)
     server = QLocalServer()
     if not server.listen(name):
@@ -34,6 +39,7 @@ def serve(name: str, on_command: Callable[[str], None]) -> QLocalServer | None:
 
     def accept() -> None:
         while (socket := server.nextPendingConnection()) is not None:
+            socket.disconnected.connect(socket.deleteLater)
             if socket.bytesAvailable():
                 read(socket)
             else:

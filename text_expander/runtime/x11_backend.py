@@ -6,6 +6,7 @@ import re
 import subprocess
 import threading
 import time
+from uuid import uuid4
 
 from ..models import CapabilityReport, Snippet, normalize_hotkey
 from ..placeholders import collect_fields, render_placeholders
@@ -31,6 +32,16 @@ class X11Backend(RuntimeBackend):
             "Next",
             "Delete",
             "Escape",
+            "KP_Left",
+            "KP_Right",
+            "KP_Up",
+            "KP_Down",
+            "KP_Home",
+            "KP_End",
+            "KP_Prior",
+            "KP_Next",
+            "KP_Delete",
+            "KP_Begin",
         }
     )
 
@@ -113,6 +124,7 @@ class X11Backend(RuntimeBackend):
         self._running = False
         self._buffer = ""
         self._pressed_keycodes: set[int] = set()
+        self._caps_lock_on = False
         self._modifier_keycodes = self._detect_modifier_keycodes()
         self._suppress_until = 0.0
         # True while an expansion round-trip is in flight; prevents
@@ -121,8 +133,12 @@ class X11Backend(RuntimeBackend):
         # Keymap is rebuilt by the listener thread on layout change; readers
         # take a snapshot reference so they always see a consistent map.
         self._keymap_lock = threading.RLock()
+        self._last_keymap_check = 0.0
+        self._terminal_cache: dict[str, tuple[bool, float]] = {}
+        self._last_active_win: tuple[str, bool, float] | None = None
+        self._active_win_cache: tuple[str, str, float] = ("0", "", 0.0)
 
-    def _load_keymap(self) -> dict[int, tuple[str, str]]:
+    def _load_keymap(self) -> dict[int, tuple[str, ...]]:
         try:
             result = subprocess.run(
                 ["xmodmap", "-pke"],
@@ -134,7 +150,7 @@ class X11Backend(RuntimeBackend):
         except (FileNotFoundError, subprocess.CalledProcessError):
             return {}
 
-        mapping: dict[int, tuple[str, str]] = {}
+        mapping: dict[int, tuple[str, ...]] = {}
         for line in result.stdout.splitlines():
             if not line.startswith("keycode"):
                 continue
@@ -142,15 +158,25 @@ class X11Backend(RuntimeBackend):
             if len(parts) != 2:
                 continue
             keycode = int(parts[0].split()[1])
-            symbols = parts[1].split()
-            primary = symbols[0] if symbols else ""
-            shifted = symbols[1] if len(symbols) > 1 else primary
-            mapping[keycode] = (primary, shifted)
+            symbols = parts[1].split()[:6]
+            if not symbols:
+                continue
+            mapping[keycode] = tuple(symbols)
         return mapping
 
     def _detect_modifier_keycodes(self) -> dict[str, set[int]]:
-        modifiers = {"shift": set(), "ctrl": set(), "alt": set(), "super": set()}
-        for keycode, (primary, _) in self.keymap.items():
+        modifiers: dict[str, set[int]] = {
+            "shift": set(),
+            "ctrl": set(),
+            "alt": set(),
+            "super": set(),
+            "altgr": set(),
+            "caps": set(),
+        }
+        for keycode, symbols in self.keymap.items():
+            if not symbols:
+                continue
+            primary = symbols[0]
             if primary.startswith("Shift"):
                 modifiers["shift"].add(keycode)
             elif primary.startswith("Control"):
@@ -159,6 +185,10 @@ class X11Backend(RuntimeBackend):
                 modifiers["alt"].add(keycode)
             elif primary.startswith("Super"):
                 modifiers["super"].add(keycode)
+            elif primary in ("ISO_Level3_Shift", "Mode_switch"):
+                modifiers["altgr"].add(keycode)
+            elif primary == "Caps_Lock":
+                modifiers["caps"].add(keycode)
         return modifiers
 
     def _maybe_reload_keymap(self) -> None:
@@ -166,7 +196,13 @@ class X11Backend(RuntimeBackend):
 
         Runs on interval or when encountering unmapped keycodes.
         Also rebuilds the modifier-keycode sets so hotkey detection tracks the new map.
+        Debounced to avoid repeated subprocess flooding on rapid unmapped key events.
         """
+        now = time.time()
+        with self._keymap_lock:
+            if now - self._last_keymap_check < 2.0:
+                return
+            self._last_keymap_check = now
         fresh = self._load_keymap()
         if not fresh:
             return
@@ -263,48 +299,48 @@ class X11Backend(RuntimeBackend):
 
     def _set_clipboard(self, text: str) -> bool:
         encoded = text.encode("utf-8")
-        success = False
         if probe_binary("xclip"):
             try:
-                res1 = subprocess.run(
+                res = subprocess.run(
                     ["xclip", "-selection", "clipboard"],
                     input=encoded,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=1.0,
                 )
-                res2 = subprocess.run(
-                    ["xclip", "-selection", "primary"],
-                    input=encoded,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=1.0,
-                )
-                success = (res1.returncode == 0)
+                if res.returncode == 0:
+                    return True
             except Exception:
                 pass
-        if not success and probe_binary("xsel"):
+        if probe_binary("xsel"):
             try:
-                res1 = subprocess.run(
+                res = subprocess.run(
                     ["xsel", "--clipboard", "--input"],
                     input=encoded,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=1.0,
                 )
-                res2 = subprocess.run(
-                    ["xsel", "--primary", "--input"],
-                    input=encoded,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=1.0,
-                )
-                success = (res1.returncode == 0)
+                if res.returncode == 0:
+                    return True
             except Exception:
                 pass
-        return success
+        return False
 
     def _is_terminal_window(self) -> bool:
+        now = time.time()
+        # Fast path: check cached result for active window within 1.0s TTL
+        with self._state_lock:
+            if self._last_active_win is not None:
+                _, is_term, ts = self._last_active_win
+                if now - ts < 1.0:
+                    return is_term
+
+        if not probe_binary("xdotool"):
+            with self._state_lock:
+                self._last_active_win = ("unknown", False, now)
+            return False
+
         try:
             pid_res = subprocess.run(
                 ["xdotool", "getactivewindow", "getwindowpid"],
@@ -319,6 +355,8 @@ class X11Backend(RuntimeBackend):
                 if comm_path.exists():
                     comm = comm_path.read_text(encoding="utf-8", errors="ignore").strip().lower()
                     if any(term in comm for term in self._TERMINAL_NAMES):
+                        with self._state_lock:
+                            self._last_active_win = (str(pid), True, now)
                         return True
         except Exception:
             pass
@@ -333,20 +371,97 @@ class X11Backend(RuntimeBackend):
             )
             if win_res.returncode == 0 and win_res.stdout.strip().isdigit():
                 win_id = win_res.stdout.strip()
-                prop_res = subprocess.run(
-                    ["xprop", "-id", win_id, "WM_CLASS"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=0.3,
-                )
-                if prop_res.returncode == 0:
-                    prop_lower = prop_res.stdout.lower()
-                    if any(term in prop_lower for term in self._TERMINAL_CLASSES):
-                        return True
+                with self._state_lock:
+                    cached = self._terminal_cache.get(win_id)
+                if cached is not None:
+                    is_term, ts = cached
+                    if now - ts < 5.0:
+                        with self._state_lock:
+                            self._last_active_win = (win_id, is_term, now)
+                        return is_term
+
+                if probe_binary("xprop"):
+                    prop_res = subprocess.run(
+                        ["xprop", "-id", win_id, "WM_CLASS"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        timeout=0.3,
+                    )
+                    if prop_res.returncode == 0:
+                        prop_lower = prop_res.stdout.lower()
+                        is_term = any(term in prop_lower for term in self._TERMINAL_CLASSES)
+                        with self._state_lock:
+                            self._terminal_cache[win_id] = (is_term, now)
+                            self._last_active_win = (win_id, is_term, now)
+                        return is_term
         except Exception:
             pass
+
+        with self._state_lock:
+            self._last_active_win = ("unknown", False, now)
         return False
+
+    def _active_window_name(self) -> str:
+        now = time.time()
+        with self._state_lock:
+            win_id, name, ts = self._active_win_cache
+            if now - ts < 1.0 and win_id != "0":
+                return name
+
+        if not probe_binary("xdotool"):
+            return ""
+
+        parts: list[str] = []
+        current_win_id = "0"
+        try:
+            pid_res = subprocess.run(
+                ["xdotool", "getactivewindow", "getwindowpid"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.3,
+            )
+            if pid_res.returncode == 0 and pid_res.stdout.strip().isdigit():
+                pid = int(pid_res.stdout.strip())
+                current_win_id = str(pid)
+                comm_path = Path(f"/proc/{pid}/comm")
+                if comm_path.exists():
+                    comm = comm_path.read_text(encoding="utf-8", errors="ignore").strip()
+                    if comm:
+                        parts.append(comm)
+        except Exception:
+            pass
+
+        try:
+            win_res = subprocess.run(
+                ["xdotool", "getactivewindow"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.3,
+            )
+            if win_res.returncode == 0 and win_res.stdout.strip().isdigit():
+                wid = win_res.stdout.strip()
+                if current_win_id == "0":
+                    current_win_id = wid
+                if probe_binary("xprop"):
+                    prop_res = subprocess.run(
+                        ["xprop", "-id", wid, "WM_CLASS"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        timeout=0.3,
+                    )
+                    if prop_res.returncode == 0:
+                        parts.append(prop_res.stdout)
+        except Exception:
+            pass
+
+        combined = " ".join(parts).strip()
+        with self._state_lock:
+            self._active_win_cache = (current_win_id, combined, now)
+        return combined
 
     def inject_text(
         self, text: str, preserve_trailing_newline: bool = True, values: dict[str, str] | None = None
@@ -355,14 +470,24 @@ class X11Backend(RuntimeBackend):
             return False
         with self._state_lock:
             self._suppress_until = time.time() + 1.0
-        rendered = render_placeholders(text, values)
+        if "{{clipboard}}" in text and threading.current_thread() is not threading.main_thread():
+            clipboard_text = self._get_clipboard() or ""
+            try:
+                rendered = render_placeholders(text, values, clipboard_text=clipboard_text)
+            except TypeError:
+                sentinel = f"\x00__FLITKEY_CLIP_{uuid4().hex}__\x00"
+                masked = re.sub(r"\{\{clipboard(?::[^{}]*)?\}\}", lambda _: sentinel, text)
+                rendered = render_placeholders(masked, values).replace(sentinel, clipboard_text)
+        else:
+            rendered = render_placeholders(text, values)
+        rendered = rendered.replace("\r\n", "\n").replace("\r", "\n")
         if not preserve_trailing_newline:
             rendered = self._strip_single_trailing_newline(rendered)
 
         cursor_index = rendered.find("{{cursor}}")
         if cursor_index != -1:
             before_cursor = rendered[:cursor_index]
-            after_cursor = rendered[cursor_index + len("{{cursor}}"):]
+            after_cursor = rendered[cursor_index + len("{{cursor}}"):].replace("{{cursor}}", "")
             typed_text = before_cursor + after_cursor
             move_left = len(after_cursor)
         else:
@@ -383,6 +508,8 @@ class X11Backend(RuntimeBackend):
 
         if not text:
             return True
+
+        old_clipboard = self._get_clipboard()
 
         if not self._set_clipboard(text):
             return False
@@ -417,10 +544,13 @@ class X11Backend(RuntimeBackend):
                 pasted = False
 
         if not pasted:
+            if old_clipboard is not None:
+                self._set_clipboard(old_clipboard)
             return False
 
-        # Brief delay to allow target application to process paste event
-        time.sleep(0.04)
+        # Allow target application (including Electron/Chromium/LibreOffice)
+        # to finish reading X11 SelectionRequest before cursor moves or restore.
+        time.sleep(0.15)
 
         if move_left > 0:
             try:
@@ -433,6 +563,9 @@ class X11Backend(RuntimeBackend):
                 )
             except Exception:
                 pass
+
+        if old_clipboard is not None:
+            self._set_clipboard(old_clipboard)
 
         return True
 
@@ -507,7 +640,10 @@ class X11Backend(RuntimeBackend):
             elif stripped.startswith("EVENT type 5"):
                 current_event = None
                 current_detail = None
-                self._buffer = ""
+                with self._state_lock:
+                    self._buffer = ""
+                    self._last_active_win = None
+                    self._active_win_cache = ("0", "", 0.0)
             elif stripped.startswith("EVENT type 13"):
                 current_event = "raw_press"
                 current_detail = None
@@ -525,27 +661,117 @@ class X11Backend(RuntimeBackend):
                     current_event = None
                     current_detail = None
 
+        unexpected_exit = False
+        with self._state_lock:
+            if self._running:
+                self._running = False
+                if self._process is process:
+                    self._process = None
+                unexpected_exit = True
+        if unexpected_exit:
+            self.status_changed.emit("X11 keyboard listener stopped unexpectedly.")
+
     def _is_running(self) -> bool:
         with self._state_lock:
             return self._running and self._process is not None
 
+    def _is_pause_hotkey_match(self, keycode: int) -> bool:
+        key_name = self._hotkey_name_for_keycode(keycode)
+        if not key_name:
+            return False
+
+        active_modifiers = []
+        if self._pressed_keycodes & self._modifier_keycodes["ctrl"]:
+            active_modifiers.append("Ctrl")
+        if self._pressed_keycodes & self._modifier_keycodes["alt"]:
+            active_modifiers.append("Alt")
+        if self._pressed_keycodes & self._modifier_keycodes["shift"]:
+            active_modifiers.append("Shift")
+        if self._pressed_keycodes & self._modifier_keycodes["super"]:
+            active_modifiers.append("Win")
+
+        pressed = "+".join(active_modifiers + [key_name])
+        return self._normalize_hotkey(pressed) == self._normalize_hotkey(self._pause_hotkey)
+
+    def _is_sensitive_window(self) -> bool:
+        win_name = self._active_window_name().lower()
+        if not win_name:
+            return False
+        sensitive_patterns = (
+            "pinentry",
+            "polkit",
+            "sudo",
+            "gcr-prompter",
+            "ssh-askpass",
+            "ksshaskpass",
+            "gnome-keyring",
+            "kwallet",
+            "1password",
+            "keepass",
+            "keepassxc",
+            "bitwarden",
+            "authenticator",
+            "password",
+            "passphrase",
+            "credential",
+            "authentication",
+            "unlock",
+        )
+        return any(pattern in win_name for pattern in sensitive_patterns)
+
+    def _has_command_modifier_pressed(self) -> bool:
+        """Return True when Ctrl, Alt, or Super (excluding AltGr) is held."""
+        command_keycodes = (
+            self._modifier_keycodes.get("ctrl", set())
+            | self._modifier_keycodes.get("alt", set())
+            | self._modifier_keycodes.get("super", set())
+        )
+        return bool(self._pressed_keycodes & command_keycodes)
+
     def _handle_press(self, keycode: int) -> None:
         with self._state_lock:
             self._pressed_keycodes.add(keycode)
-            if self._paused or self._expanding or time.time() < self._suppress_until:
+            if keycode in self._modifier_keycodes.get("caps", set()):
+                self._caps_lock_on = not self._caps_lock_on
+                return
+            # Check pause hotkey first even when paused
+            if self._is_pause_hotkey_match(keycode):
+                self.toggle_pause()
+                self._buffer = ""
                 return
 
+            if self._paused or self._expanding or time.time() < self._suppress_until:
+                return
+            has_exclusions = bool(self._excluded_apps)
+
+        if has_exclusions and self.is_app_excluded(self._active_window_name()):
+            with self._state_lock:
+                self._buffer = ""
+            return
+
+        if self._is_sensitive_window():
+            with self._state_lock:
+                self._buffer = ""
+            return
+
+        with self._state_lock:
             if self._is_hotkey_match(keycode):
+                return
+
+            if self._has_command_modifier_pressed():
+                self._buffer = ""
+                self._last_active_win = None
+                self._active_win_cache = ("0", "", 0.0)
                 return
 
             # Navigation/clearing keys invalidate the on-screen text the buffer
             # is modelling, same as the Windows backend.
-            symbols = self.keymap.get(keycode)
-            if symbols and symbols[0] in self._BUFFER_RESET_SYMBOLS:
+            symbol = self._resolve_symbol(keycode)
+            if symbol in self._BUFFER_RESET_SYMBOLS:
                 self._buffer = ""
                 return
 
-            text = self._keycode_to_text(keycode)
+            text = self._symbol_to_char(symbol) if symbol else None
             if text is None:
                 return
             if text == "\b":
@@ -595,78 +821,216 @@ class X11Backend(RuntimeBackend):
     _normalize_hotkey = staticmethod(normalize_hotkey)
 
     def _hotkey_name_for_keycode(self, keycode: int) -> str | None:
-        symbols = self.keymap.get(keycode)
+        with self._keymap_lock:
+            symbols = self.keymap.get(keycode)
         if not symbols:
             # Unknown keycode: the layout may have changed since startup.
             self._maybe_reload_keymap()
-            symbols = self.keymap.get(keycode)
+            with self._keymap_lock:
+                symbols = self.keymap.get(keycode)
         if not symbols:
             return None
         primary = symbols[0]
-        if primary.startswith(("Shift", "Control", "Alt", "Super", "Meta")):
+        if (
+            primary.startswith(("Shift", "Control", "Alt", "Super", "Meta"))
+            or primary in ("ISO_Level3_Shift", "Mode_switch", "Caps_Lock", "NoSymbol")
+        ):
             return None
         if len(primary) == 1:
             return primary.upper()
+        if primary.startswith("F") and primary[1:].isdigit() and 1 <= int(primary[1:]) <= 24:
+            return primary
         special_map = {
             "space": "Space",
             "Return": "Enter",
+            "KP_Enter": "Enter",
             "Tab": "Tab",
             "Escape": "Escape",
+            "Delete": "Delete",
+            "BackSpace": "Backspace",
+            "Home": "Home",
+            "End": "End",
+            "Prior": "PageUp",
+            "Next": "PageDown",
+            "Insert": "Insert",
+            "Left": "Left",
+            "Right": "Right",
+            "Up": "Up",
+            "Down": "Down",
+            "comma": ",",
+            "period": ".",
+            "slash": "/",
+            "minus": "-",
+            "equal": "=",
+            "semicolon": ";",
+            "apostrophe": "'",
+            "bracketleft": "[",
+            "bracketright": "]",
+            "backslash": "\\",
+            "grave": "`",
         }
         return special_map.get(primary)
 
-    def _keycode_to_text(self, keycode: int) -> str | None:
-        symbols = self.keymap.get(keycode)
+    _TRANSLATION: dict[str, str] = {
+        "space": " ",
+        "BackSpace": "\b",
+        "Return": "\n",
+        "Tab": "\t",
+        "minus": "-",
+        "underscore": "_",
+        "equal": "=",
+        "plus": "+",
+        "bracketleft": "[",
+        "braceleft": "{",
+        "bracketright": "]",
+        "braceright": "}",
+        "semicolon": ";",
+        "colon": ":",
+        "apostrophe": "'",
+        "quotedbl": '"',
+        "comma": ",",
+        "less": "<",
+        "period": ".",
+        "greater": ">",
+        "slash": "/",
+        "question": "?",
+        "backslash": "\\",
+        "bar": "|",
+        "grave": "`",
+        "asciitilde": "~",
+        "exclam": "!",
+        "at": "@",
+        "numbersign": "#",
+        "dollar": "$",
+        "percent": "%",
+        "asciicircum": "^",
+        "ampersand": "&",
+        "asterisk": "*",
+        "parenleft": "(",
+        "parenright": ")",
+        "EuroSign": "€",
+        "sterling": "£",
+        "yen": "¥",
+        "cent": "¢",
+        "section": "§",
+        "degree": "°",
+        "mu": "µ",
+        "plusminus": "±",
+        "twosuperior": "²",
+        "threesuperior": "³",
+        "onesuperior": "¹",
+        "onequarter": "¼",
+        "onehalf": "½",
+        "threequarters": "¾",
+        "brokenbar": "¦",
+        "currency": "¤",
+        "notsign": "¬",
+        "copyright": "©",
+        "registered": "®",
+        "trademark": "™",
+        "guillemotleft": "«",
+        "guillemotright": "»",
+        "questiondown": "¿",
+        "exclamdown": "¡",
+        "ssharp": "ß",
+        "adiaeresis": "ä",
+        "Adiaeresis": "Ä",
+        "odiaeresis": "ö",
+        "Odiaeresis": "Ö",
+        "udiaeresis": "ü",
+        "Udiaeresis": "Ü",
+        "eacute": "é",
+        "Eacute": "É",
+        "egrave": "è",
+        "Egrave": "È",
+        "ecircumflex": "ê",
+        "Ecircumflex": "Ê",
+        "agrave": "à",
+        "Agrave": "À",
+        "ccedilla": "ç",
+        "Ccedilla": "Ç",
+        "ntilde": "ñ",
+        "Ntilde": "Ñ",
+        "KP_0": "0",
+        "KP_1": "1",
+        "KP_2": "2",
+        "KP_3": "3",
+        "KP_4": "4",
+        "KP_5": "5",
+        "KP_6": "6",
+        "KP_7": "7",
+        "KP_8": "8",
+        "KP_9": "9",
+        "KP_Decimal": ".",
+        "KP_Separator": ",",
+        "KP_Add": "+",
+        "KP_Subtract": "-",
+        "KP_Multiply": "*",
+        "KP_Divide": "/",
+        "KP_Equal": "=",
+        "KP_Space": " ",
+        "KP_Enter": "\n",
+        "KP_Tab": "\t",
+    }
+
+    def _symbol_to_char(self, symbol: str) -> str | None:
+        if not symbol or symbol == "NoSymbol":
+            return None
+        if len(symbol) == 1:
+            return symbol
+        if symbol in self._TRANSLATION:
+            return self._TRANSLATION[symbol]
+        if symbol.startswith("U") and len(symbol) >= 5:
+            hex_part = symbol[1:]
+            if all(ch in "0123456789abcdefABCDEF" for ch in hex_part):
+                codepoint = int(hex_part, 16)
+                if 0x20 <= codepoint <= 0x10FFFF and not (0xD800 <= codepoint <= 0xDFFF):
+                    return chr(codepoint)
+        return None
+
+    def _resolve_symbol(self, keycode: int) -> str | None:
+        with self._keymap_lock:
+            symbols = self.keymap.get(keycode)
         if not symbols:
             # Unknown keycode: the layout may have changed since startup.
             self._maybe_reload_keymap()
-            symbols = self.keymap.get(keycode)
+            with self._keymap_lock:
+                symbols = self.keymap.get(keycode)
         if not symbols:
             return None
 
-        shift_active = bool(self._pressed_keycodes & self._modifier_keycodes["shift"])
-        symbol = symbols[1] if shift_active else symbols[0]
-        translation = {
-            "space": " ",
-            "BackSpace": "\b",
-            "Return": "\n",
-            "Tab": "\t",
-            "minus": "-",
-            "underscore": "_",
-            "equal": "=",
-            "plus": "+",
-            "bracketleft": "[",
-            "braceleft": "{",
-            "bracketright": "]",
-            "braceright": "}",
-            "semicolon": ";",
-            "colon": ":",
-            "apostrophe": "'",
-            "quotedbl": '"',
-            "comma": ",",
-            "less": "<",
-            "period": ".",
-            "greater": ">",
-            "slash": "/",
-            "question": "?",
-            "backslash": "\\",
-            "bar": "|",
-            "grave": "`",
-            "asciitilde": "~",
-            "exclam": "!",
-            "at": "@",
-            "numbersign": "#",
-            "dollar": "$",
-            "percent": "%",
-            "asciicircum": "^",
-            "ampersand": "&",
-            "asterisk": "*",
-            "parenleft": "(",
-            "parenright": ")",
-        }
-        if len(symbol) == 1:
-            return symbol
-        return translation.get(symbol)
+        shift_active = bool(self._pressed_keycodes & self._modifier_keycodes.get("shift", set()))
+        altgr_active = bool(self._pressed_keycodes & self._modifier_keycodes.get("altgr", set()))
+
+        def pick(*indices: int) -> str | None:
+            for idx in indices:
+                if idx < len(symbols):
+                    sym = symbols[idx]
+                    if sym and sym != "NoSymbol":
+                        return sym
+            return None
+
+        if altgr_active:
+            if shift_active:
+                return pick(5, 3, 1, 0)
+            return pick(4, 2, 0)
+
+        primary = pick(0)
+        if primary is None:
+            return None
+        shifted = pick(1, 0)
+        if self._caps_lock_on:
+            base_char = self._symbol_to_char(primary)
+            if base_char and base_char.isalpha():
+                effective_shift = not shift_active
+                return shifted if effective_shift else primary
+        return shifted if shift_active else primary
+
+    def _keycode_to_text(self, keycode: int) -> str | None:
+        symbol = self._resolve_symbol(keycode)
+        if not symbol:
+            return None
+        return self._symbol_to_char(symbol)
 
     def _check_keyword_match(self) -> None:
         with self._state_lock:
@@ -679,6 +1043,10 @@ class X11Backend(RuntimeBackend):
                     continue
                 keyword = snippet.keyword if self._case_sensitive else snippet.keyword.lower()
                 if buffer_value.endswith(keyword):
+                    if snippet.word_boundary:
+                        idx = len(buffer_value) - len(keyword)
+                        if idx > 0 and (buffer_value[idx - 1].isalnum() or buffer_value[idx - 1] == "_"):
+                            continue
                     matches.append((len(keyword), snippet))
             if not matches:
                 return
@@ -712,8 +1080,9 @@ class X11Backend(RuntimeBackend):
                 self._buffer = ""
             self.fill_requested.emit(snippet.id, False)
             return
-        self.inject_text(snippet.expansion_text, preserve_trailing_newline=False)
+        injected = self.inject_text(snippet.expansion_text, preserve_trailing_newline=False)
         with self._state_lock:
             self._buffer = ""
             self._suppress_until = time.time() + 0.1
-        self.snippet_triggered.emit(snippet.id)
+        if injected:
+            self.snippet_triggered.emit(snippet.id)

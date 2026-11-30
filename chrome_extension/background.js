@@ -29,10 +29,11 @@ async function refreshContextMenus() {
     });
 
     enabledSnippets.slice(0, 20).forEach(snippet => {
+      const triggerLabel = (snippet.trigger_type === 'keyword' && snippet.keyword) ? snippet.keyword : 'Quick Insert';
       chrome.contextMenus.create({
         id: `snip_${snippet.id}`,
         parentId: 'flitkey-root',
-        title: `${snippet.label} (${snippet.trigger_type === 'keyword' ? snippet.keyword : snippet.hotkey || 'No trigger'})`,
+        title: `${snippet.label} (${triggerLabel})`,
         contexts: ['editable']
       });
     });
@@ -67,10 +68,16 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const snippet = snippets.find(s => s.id === snippetId);
 
   if (snippet) {
-    chrome.tabs.sendMessage(tab.id, {
-      action: 'INSERT_SNIPPET',
-      snippetText: snippet.expansion_text
-    });
+    try {
+      await chrome.tabs.sendMessage(tab.id, {
+        action: 'INSERT_SNIPPET',
+        snippetText: snippet.expansion_text,
+        snippet: snippet,
+        read_clipboard: Boolean(snippet.read_clipboard)
+      });
+    } catch (err) {
+      console.warn('FlitKey: Could not insert snippet into tab:', err?.message || err);
+    }
   }
 });
 
@@ -97,14 +104,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ success: true, paused: settings.paused });
       } else if (message.action === 'INSERT_INTO_ACTIVE_TAB') {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (tab && tab.id) {
-          chrome.tabs.sendMessage(tab.id, {
+        if (!tab || !tab.id) {
+          sendResponse({ success: false, error: 'No active tab found.' });
+          return;
+        }
+        try {
+          const response = await chrome.tabs.sendMessage(tab.id, {
             action: 'INSERT_SNIPPET',
-            snippetText: message.snippetText
+            snippetText: message.snippetText,
+            snippet: message.snippet,
+            read_clipboard: Boolean(message.read_clipboard)
           });
-          sendResponse({ success: true });
-        } else {
-          sendResponse({ success: false, error: 'No active tab found' });
+          if (response && response.success === false) {
+            sendResponse({ success: false, error: response.error || 'Could not insert snippet into this page.' });
+          } else {
+            sendResponse(response || { success: true });
+          }
+        } catch (err) {
+          sendResponse({
+            success: false,
+            error: 'Insertion is not supported on this page (e.g., chrome://, PDF, or restricted page).'
+          });
         }
       }
     } catch (err) {

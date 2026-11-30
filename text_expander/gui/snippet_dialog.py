@@ -60,7 +60,9 @@ class SnippetDialog(QDialog):
         self.trigger_type_combo = QComboBox()
         self.trigger_type_combo.addItems(["keyword", "hotkey"])
         self.keyword_edit = QLineEdit()
+        self.keyword_edit.setMaxLength(100)
         self.keyword_edit.setPlaceholderText("e.g. /follow")
+        self.word_boundary_checkbox = QCheckBox("Word boundary only (expand after space/punctuation)")
         self.hotkey_edit = HotkeyEdit()
         self.hotkey_edit.setToolTip("Click here, then press the key combination")
         self.expansion_edit = QPlainTextEdit()
@@ -76,6 +78,7 @@ class SnippetDialog(QDialog):
         form.addRow("Label", self.label_edit)
         form.addRow("Trigger type", self.trigger_type_combo)
         form.addRow("Keyword", self.keyword_edit)
+        form.addRow("", self.word_boundary_checkbox)
         form.addRow("Hotkey", self.hotkey_edit)
         form.addRow("Expansion", self.expansion_edit)
         form.addRow("", self.enabled_checkbox)
@@ -114,12 +117,14 @@ class SnippetDialog(QDialog):
         self.setLayout(layout)
 
         self.trigger_type_combo.currentTextChanged.connect(self._refresh_fields)
+        self._snippet = snippet
         self._snippet_id = snippet.id if snippet else None
 
         if snippet:
             self.label_edit.setText(snippet.label)
             self.trigger_type_combo.setCurrentText(snippet.trigger_type)
             self.keyword_edit.setText(snippet.keyword)
+            self.word_boundary_checkbox.setChecked(snippet.word_boundary)
             self.hotkey_edit.set_hotkey(snippet.hotkey)
             self.expansion_edit.setPlainText(snippet.expansion_text)
             self.enabled_checkbox.setChecked(snippet.enabled)
@@ -127,7 +132,10 @@ class SnippetDialog(QDialog):
 
     def _refresh_fields(self) -> None:
         trigger_type = self.trigger_type_combo.currentText()
-        self.keyword_edit.setEnabled(trigger_type == "keyword")
+        is_keyword = trigger_type == "keyword"
+        self.keyword_edit.setEnabled(is_keyword)
+        self.word_boundary_checkbox.setEnabled(is_keyword)
+        self.word_boundary_checkbox.setVisible(is_keyword)
         self.hotkey_edit.setEnabled(trigger_type == "hotkey")
 
     def _accept(self) -> None:
@@ -147,12 +155,18 @@ class SnippetDialog(QDialog):
         self.accept()
 
     def snippet(self) -> Snippet:
+        pack_id = self._snippet.pack_id if self._snippet else ""
+        use_count = self._snippet.use_count if self._snippet else 0
+        trigger_type = self.trigger_type_combo.currentText()
         return Snippet(
             id=self._snippet_id or Snippet("", "").id,
             label=self.label_edit.text().strip(),
-            trigger_type=self.trigger_type_combo.currentText(),
+            trigger_type=trigger_type,
             keyword=self.keyword_edit.text().strip(),
             hotkey=self.hotkey_edit.hotkey(),
             expansion_text=self.expansion_edit.toPlainText(),
             enabled=self.enabled_checkbox.isChecked(),
+            pack_id=pack_id,
+            use_count=use_count,
+            word_boundary=self.word_boundary_checkbox.isChecked() if trigger_type == "keyword" else False,
         )

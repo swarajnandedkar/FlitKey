@@ -22,6 +22,9 @@ OutputDir=..\dist\windows
 OutputBaseFilename=FlitKey-Setup-{#MyAppVersion}-x64
 SetupIconFile=..\build\windows\flitkey.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
+AppMutex=FlitKey_SingleInstance_Mutex
+CloseApplications=force
+CloseApplicationsFilter=*.exe
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
@@ -32,6 +35,9 @@ Source: "..\build\windows\dist\FlitKey\*"; DestDir: "{app}"; Flags: ignoreversio
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "FlitKey"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch FlitKey"; Flags: nowait postinstall skipifsilent

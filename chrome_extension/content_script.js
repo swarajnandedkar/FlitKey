@@ -10,16 +10,52 @@
   window.__flitkey_content_script_injected = true;
 
   let keyBuffer = '';
+  let typedSinceReset = 0;
   let activeElement = null;
+  let lastSelectionRange = null;
+  let lastSelectionElement = null;
   let cachedSnippets = [];
-  let cachedSettings = { paused: false, case_sensitive: false, show_toast: true };
+
+  const defaultSettings = (typeof FlitKeyStorage !== 'undefined' && FlitKeyStorage.DEFAULT_SETTINGS)
+    ? FlitKeyStorage.DEFAULT_SETTINGS
+    : {
+        paused: false,
+        case_sensitive: false,
+        show_toast: true,
+        sound_notification: false,
+        site_mode: 'denylist',
+        disabled_domains: [],
+        disabled_domains_customized: false,
+        enabled_domains: [],
+        confirm_clipboard: true
+      };
+  let cachedSettings = { ...defaultSettings };
+
+  function resetKeyTracking() {
+    keyBuffer = '';
+    typedSinceReset = 0;
+  }
+
+  function getEventTarget(e) {
+    return (e.composedPath && e.composedPath()[0]) || e.target;
+  }
+
+  function getDeepActiveElement() {
+    let el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+      el = el.shadowRoot.activeElement;
+    }
+    return el;
+  }
 
   // Load state from background service worker
   function updateState() {
     chrome.runtime.sendMessage({ action: 'GET_STATE' }, (response) => {
       if (response && response.snippets) {
         cachedSnippets = response.snippets;
-        cachedSettings = response.settings || cachedSettings;
+        cachedSettings = response.settings
+          ? { ...defaultSettings, ...response.settings }
+          : { ...defaultSettings };
       }
     });
   }
@@ -30,38 +66,180 @@
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName === 'local') {
       if (changes.snippets) cachedSnippets = changes.snippets.newValue || [];
-      if (changes.settings) cachedSettings = changes.settings.newValue || cachedSettings;
+      if (changes.settings) {
+        cachedSettings = {
+          ...defaultSettings,
+          ...(changes.settings.newValue || {})
+        };
+      }
     }
   });
 
-  // Track focused element
+  function isSiteAllowed() {
+    if (typeof FlitKeyStorage !== 'undefined' && FlitKeyStorage.isDomainAllowed) {
+      return FlitKeyStorage.isDomainAllowed(window.location.hostname, cachedSettings);
+    }
+    const host = (window.location.hostname || '').toLowerCase();
+    const sensitive = [
+      'accounts.google.com',
+      'login.microsoftonline.com',
+      'login.live.com',
+      'appleid.apple.com',
+      'auth0.com',
+      'okta.com',
+      'onelogin.com',
+      'github.com',
+      'gitlab.com',
+      'bitwarden.com',
+      'vault.bitwarden.com',
+      '1password.com',
+      'lastpass.com',
+      'dashlane.com',
+      'keepersecurity.com',
+      'paypal.com',
+      'chase.com',
+      'bankofamerica.com',
+      'wellsfargo.com',
+      'citi.com',
+      'capitalone.com'
+    ];
+    return !sensitive.some(d => host === d || host.endsWith('.' + d));
+  }
+
+  function isSensitiveField(el) {
+    if (!el) return false;
+
+    // 1. Explicit password inputs
+    const type = (el.type || el.getAttribute?.('type') || '').toLowerCase();
+    if (type === 'password') return true;
+
+    // 2. Sensitive autocomplete attribute values
+    const autocomplete = (el.getAttribute?.('autocomplete') || '').toLowerCase();
+    const sensitiveAutocompletes = [
+      'current-password',
+      'new-password',
+      'one-time-code',
+      'cc-number',
+      'cc-exp',
+      'cc-exp-month',
+      'cc-exp-year',
+      'cc-csc',
+      'cc-cvv',
+      'cc-type',
+      'transaction-amount'
+    ];
+    if (sensitiveAutocompletes.some(token => autocomplete.includes(token))) {
+      return true;
+    }
+
+    // 3. Name, ID, placeholder, or aria attributes matching sensitive patterns
+    const id = (el.id || '').toLowerCase();
+    const name = (el.name || el.getAttribute?.('name') || '').toLowerCase();
+    const placeholder = (el.placeholder || el.getAttribute?.('placeholder') || '').toLowerCase();
+    const ariaLabel = (el.getAttribute?.('aria-label') || '').toLowerCase();
+    const testId = (el.getAttribute?.('data-testid') || '').toLowerCase();
+
+    const sensitivePattern = /(?:password|passwd|pwd|passcode|token|otp|mfa|2fa|cvv|cvc|cc_num|creditcard|cardnumber|ssn|secret)/i;
+    if (
+      sensitivePattern.test(id) ||
+      sensitivePattern.test(name) ||
+      sensitivePattern.test(placeholder) ||
+      sensitivePattern.test(ariaLabel) ||
+      sensitivePattern.test(testId)
+    ) {
+      return true;
+    }
+
+    // 4. Custom data-sensitive flag
+    if (el.getAttribute?.('data-sensitive') === 'true' || el.closest?.('[data-sensitive="true"]')) {
+      return true;
+    }
+
+    // 5. Inputmode numeric with sensitive identifier
+    const inputMode = (el.getAttribute?.('inputmode') || '').toLowerCase();
+    if (inputMode === 'numeric' && (id.includes('pin') || name.includes('pin') || id.includes('otp') || name.includes('otp'))) {
+      return true;
+    }
+
+    return false;
+  }
+
+  function isContentEditableElement(el) {
+    if (!el) return false;
+    return Boolean(
+      el.isContentEditable ||
+      el.getAttribute?.('contenteditable') === 'true' ||
+      el.closest?.('[contenteditable="true"]')
+    );
+  }
+
+  function saveCurrentSelection(targetEl = null) {
+    const el = targetEl || activeElement || getDeepActiveElement();
+    if (!el || isSensitiveField(el) || !isContentEditableElement(el)) return;
+    if (typeof window.getSelection !== 'function') return;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      const rootEditable = el.closest?.('[contenteditable="true"]') || el;
+      if (rootEditable && rootEditable.contains?.(range.commonAncestorContainer)) {
+        lastSelectionRange = range.cloneRange();
+        lastSelectionElement = el;
+      }
+    }
+  }
+
+  // Track focused element (including open Shadow DOM)
   document.addEventListener('focusin', (e) => {
-    if (isEditable(e.target)) {
-      activeElement = e.target;
-      keyBuffer = '';
+    const target = getEventTarget(e);
+    if (isSensitiveField(target) || !isSiteAllowed()) {
+      activeElement = null;
+      lastSelectionRange = null;
+      lastSelectionElement = null;
+      resetKeyTracking();
+      return;
+    }
+    if (isEditable(target)) {
+      activeElement = target;
+      resetKeyTracking();
+      if (isContentEditableElement(target)) {
+        saveCurrentSelection(target);
+      } else {
+        lastSelectionRange = null;
+        lastSelectionElement = null;
+      }
     }
   });
+
+  // Track contenteditable selection changes
+  document.addEventListener('selectionchange', () => saveCurrentSelection());
+  document.addEventListener('keyup', () => saveCurrentSelection());
+  document.addEventListener('pointerup', () => saveCurrentSelection());
 
   // Clear keybuffer when pointer/mouse clicks anywhere to prevent stale trigger sequences
   document.addEventListener('pointerdown', () => {
-    keyBuffer = '';
+    resetKeyTracking();
   });
 
   function isEditable(el) {
     if (!el) return false;
+    if (isSensitiveField(el)) return false;
     const tagName = el.tagName ? el.tagName.toLowerCase() : '';
     return (
       tagName === 'input' ||
       tagName === 'textarea' ||
-      el.isContentEditable ||
-      el.getAttribute?.('contenteditable') === 'true' ||
-      Boolean(el.closest?.('[contenteditable="true"]'))
+      isContentEditableElement(el)
     );
   }
 
   let isExpanding = false;
   let suppressTriggerKey = null;
   let suppressTimeout = null;
+
+  function clearTriggerKeySuppression() {
+    suppressTriggerKey = null;
+    clearTimeout(suppressTimeout);
+    suppressTimeout = null;
+  }
 
   function setTriggerKeySuppression(key) {
     suppressTriggerKey = key;
@@ -77,8 +255,7 @@
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
-      suppressTriggerKey = null;
-      clearTimeout(suppressTimeout);
+      clearTriggerKeySuppression();
     }
   }, true);
 
@@ -97,8 +274,7 @@
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
-      suppressTriggerKey = null;
-      clearTimeout(suppressTimeout);
+      clearTriggerKeySuppression();
     }
   }, true);
 
@@ -120,6 +296,12 @@
       }
 
       if (matched) {
+        if (snippet.word_boundary) {
+          const prefixIdx = buffer.length - kw.length;
+          if (prefixIdx > 0 && /[\p{L}\p{N}_]/u.test(buffer[prefixIdx - 1])) {
+            continue;
+          }
+        }
         return snippet;
       }
     }
@@ -128,14 +310,23 @@
 
   // Monitor keydown events in capture phase to intercept keystrokes before any web app editor processes them
   window.addEventListener('keydown', (e) => {
+    clearTriggerKeySuppression();
     if (cachedSettings.paused || isExpanding) return;
-    const el = e.target;
-    if (!isEditable(el)) return;
+    if (!isSiteAllowed()) {
+      resetKeyTracking();
+      return;
+    }
+    const el = getEventTarget(e);
+    if (isSensitiveField(el) || !isEditable(el)) {
+      resetKeyTracking();
+      return;
+    }
 
     activeElement = el;
 
     if (e.key === 'Backspace') {
       keyBuffer = keyBuffer.slice(0, -1);
+      typedSinceReset = Math.max(0, typedSinceReset - 1);
       return;
     }
 
@@ -150,7 +341,7 @@
       e.key === 'Home' ||
       e.key === 'End'
     ) {
-      keyBuffer = '';
+      resetKeyTracking();
       return;
     }
 
@@ -168,30 +359,150 @@
 
         setTriggerKeySuppression(e.key);
 
-        keyBuffer = '';
-        expandSnippetInElement(el, matchedSnippet.keyword, matchedSnippet.expansion_text, matchedSnippet.label, true);
+        const typedBeforeTrigger = typedSinceReset;
+        resetKeyTracking();
+        expandSnippetInElement(
+          el,
+          matchedSnippet.keyword,
+          matchedSnippet.expansion_text,
+          matchedSnippet.label,
+          true,
+          matchedSnippet,
+          typedBeforeTrigger
+        );
         return;
       }
 
       keyBuffer = nextBuffer;
+      typedSinceReset += 1;
     }
   }, true);
 
-  async function expandSnippetInElement(el, keyword, expansionText, label, isKeydownTrigger = false) {
-    if (isExpanding) return;
+  function computeMatchLen(textBefore, keyword, isKeydownTrigger, typedCharsCount) {
+    if (!keyword) return 0;
+    let matchLen = isKeydownTrigger ? Math.max(0, keyword.length - 1) : keyword.length;
+
+    if (typeof textBefore === 'string') {
+      const prefix = keyword.slice(0, -1);
+      const matchesExact = (s) => textBefore.endsWith(s);
+      const matchesInsensitive = (s) => !cachedSettings.case_sensitive && textBefore.toLowerCase().endsWith(s.toLowerCase());
+
+      if (matchesExact(keyword) || matchesInsensitive(keyword)) {
+        matchLen = keyword.length;
+      } else if (matchesExact(prefix) || matchesInsensitive(prefix)) {
+        matchLen = keyword.length - 1;
+      }
+    }
+
+    if (isKeydownTrigger) {
+      matchLen = Math.min(matchLen, Math.max(0, typedCharsCount));
+    }
+    return matchLen;
+  }
+
+  function saveElementSelection(el) {
+    const tagName = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tagName === 'input' || tagName === 'textarea') {
+      return {
+        type: 'input',
+        start: el.selectionStart,
+        end: el.selectionEnd
+      };
+    }
+    if (isContentEditableElement(el) && typeof window.getSelection === 'function') {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        return { type: 'range', range: sel.getRangeAt(0).cloneRange() };
+      }
+      if (lastSelectionRange) {
+        return { type: 'range', range: lastSelectionRange.cloneRange() };
+      }
+    }
+    return null;
+  }
+
+  function restoreElementSelection(el, savedSelection) {
+    if (!el) return;
+    if (typeof el.focus === 'function') {
+      el.focus();
+    }
+    if (!savedSelection) return;
+    if (savedSelection.type === 'input') {
+      if (typeof savedSelection.start === 'number' && typeof savedSelection.end === 'number') {
+        try {
+          el.setSelectionRange(savedSelection.start, savedSelection.end);
+        } catch (e) {}
+      }
+    } else if (savedSelection.type === 'range' && typeof window.getSelection === 'function') {
+      const sel = window.getSelection();
+      if (sel) {
+        try {
+          sel.removeAllRanges();
+          sel.addRange(savedSelection.range);
+        } catch (e) {}
+      }
+    }
+  }
+
+  async function expandSnippetInElement(
+    el,
+    keyword,
+    expansionText,
+    label,
+    isKeydownTrigger = false,
+    snippet = null,
+    typedCharsCount = 0
+  ) {
+    if (isExpanding) return false;
+    if (isSensitiveField(el)) {
+      showToast('Expansion declined: sensitive/password field');
+      return false;
+    }
     isExpanding = true;
 
     try {
+      const hasClipboard = expansionText?.includes('{{clipboard}}');
+      if (hasClipboard) {
+        // Enforce per-snippet clipboard permission flag
+        if (snippet && !snippet.read_clipboard) {
+          showToast(`Clipboard blocked: snippet "${label || keyword}" lacks clipboard permission`);
+          return false;
+        }
+
+        // Warn or require confirmation before expanding clipboard on sites
+        if (cachedSettings.confirm_clipboard !== false) {
+          const savedSelection = saveElementSelection(el);
+          const host = window.location.hostname || 'this site';
+          const allowed = window.confirm(
+            `FlitKey Security Warning:\nSnippet "${label || keyword}" wants to insert your system clipboard contents into ${host}.\n\nAllow clipboard insertion?`
+          );
+          if (!allowed) {
+            showToast('Clipboard expansion cancelled');
+            return false;
+          }
+          restoreElementSelection(el, savedSelection);
+        }
+      }
+
       let renderedText = '';
       let cursorIndex = -1;
 
-      if (FlitKeyPlaceholders.renderSync && !expansionText?.includes('{{clipboard}}')) {
+      if (FlitKeyPlaceholders.renderSync && !hasClipboard) {
         ({ renderedText, cursorIndex } = FlitKeyPlaceholders.renderSync(expansionText));
       } else {
-        ({ renderedText, cursorIndex } = await FlitKeyPlaceholders.render(expansionText));
+        const renderResult = await FlitKeyPlaceholders.render(expansionText, {
+          allowClipboard: Boolean(!snippet || snippet.read_clipboard)
+        });
+        renderedText = renderResult.renderedText;
+        cursorIndex = renderResult.cursorIndex;
+        if (renderResult.clipboardBlocked) {
+          showToast('Clipboard blocked: snippet lacks permission');
+          return false;
+        }
       }
 
       const tagName = el.tagName ? el.tagName.toLowerCase() : '';
+      let inserted = false;
 
       if (tagName === 'input' || tagName === 'textarea') {
         const start = el.selectionStart || 0;
@@ -200,37 +511,30 @@
 
         // Dynamically detect how much of the keyword actually exists in the element before cursor
         const textBefore = val.substring(0, start);
-        let matchLen = 0;
-        if (keyword && textBefore.endsWith(keyword)) {
-          matchLen = keyword.length;
-        } else if (keyword && textBefore.endsWith(keyword.slice(0, -1))) {
-          matchLen = keyword.length - 1;
-        } else if (keyword && !cachedSettings.case_sensitive) {
-          if (textBefore.toLowerCase().endsWith(keyword.toLowerCase())) {
-            matchLen = keyword.length;
-          } else if (textBefore.toLowerCase().endsWith(keyword.slice(0, -1).toLowerCase())) {
-            matchLen = keyword.length - 1;
-          }
-        } else {
-          matchLen = isKeydownTrigger ? Math.max(0, (keyword ? keyword.length : 0) - 1) : (keyword ? keyword.length : 0);
-        }
+        const matchLen = computeMatchLen(textBefore, keyword, isKeydownTrigger, typedCharsCount);
 
         const replaceStart = Math.max(0, start - matchLen);
         const before = val.substring(0, replaceStart);
         const after = val.substring(end);
 
-        // Bypass maxlength restriction if present
-        const origMaxLength = el.getAttribute('maxlength');
-        if (origMaxLength && (before.length + renderedText.length + after.length) > parseInt(origMaxLength, 10)) {
-          el.removeAttribute('maxlength');
+        // Enforce maxlength constraint: never remove or bypass maxlength
+        const maxLenAttr = el.getAttribute?.('maxlength');
+        const maxLen = (maxLenAttr !== null && maxLenAttr !== '') ? parseInt(maxLenAttr, 10) : -1;
+        if (maxLen >= 0) {
+          const totalLength = before.length + renderedText.length + after.length;
+          if (totalLength > maxLen) {
+            showToast(`Expansion declined: exceeds maximum length (${maxLen} characters)`);
+            return false;
+          }
         }
 
         // Try inserting with document.execCommand first (preserves native undo stack)
-        let inserted = false;
         try {
-          el.focus();
-          el.setSelectionRange(replaceStart, end);
-          inserted = document.execCommand('insertText', false, renderedText);
+          if (typeof el.focus === 'function') el.focus();
+          if (typeof el.setSelectionRange === 'function') el.setSelectionRange(replaceStart, end);
+          inserted = typeof document.execCommand === 'function'
+            ? document.execCommand('insertText', false, renderedText)
+            : false;
         } catch (e) {
           inserted = false;
         }
@@ -251,7 +555,9 @@
           }
 
           try {
-            el.setSelectionRange(newCursorPos, newCursorPos);
+            if (typeof el.setSelectionRange === 'function') {
+              el.setSelectionRange(newCursorPos, newCursorPos);
+            }
           } catch (e) {
             // Ignore for input types that don't support selection range (e.g. email, number)
           }
@@ -260,48 +566,52 @@
           el.dispatchEvent(new Event('beforeinput', { bubbles: true, cancelable: true }));
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
+          inserted = true;
         } else if (cursorIndex !== -1) {
           const customPos = replaceStart + cursorIndex;
           try {
-            el.setSelectionRange(customPos, customPos);
+            if (typeof el.setSelectionRange === 'function') {
+              el.setSelectionRange(customPos, customPos);
+            }
           } catch (e) {}
         }
-
-        if (origMaxLength) {
-          el.setAttribute('maxlength', origMaxLength);
-        }
-      } else if (el.isContentEditable || el.getAttribute?.('contenteditable') === 'true' || el.closest?.('[contenteditable="true"]')) {
+      } else if (isContentEditableElement(el)) {
         // Robust ContentEditable insertion
-        const sel = window.getSelection();
+        const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+        const hadActiveSelection = Boolean(sel && sel.rangeCount > 0);
+        if (typeof el.focus === 'function') {
+          el.focus();
+        }
+        if (sel && (!hadActiveSelection || sel.rangeCount === 0) && lastSelectionRange) {
+          const rootEditable = el.closest?.('[contenteditable="true"]') || el;
+          const ancestor = lastSelectionRange.commonAncestorContainer;
+          if (!rootEditable.contains || rootEditable.contains(ancestor)) {
+            try {
+              sel.removeAllRanges();
+              sel.addRange(lastSelectionRange.cloneRange());
+            } catch (e) {}
+          }
+        }
+
         if (sel && sel.rangeCount > 0) {
           const range = sel.getRangeAt(0);
-
-          // Dynamically detect keyword characters present in the text node
-          let matchLen = isKeydownTrigger ? Math.max(0, (keyword ? keyword.length : 0) - 1) : (keyword ? keyword.length : 0);
-          if (range.startContainer && range.startContainer.nodeType === Node.TEXT_NODE) {
-            const textBefore = range.startContainer.nodeValue.slice(0, range.startOffset);
-            if (keyword && textBefore.endsWith(keyword)) {
-              matchLen = keyword.length;
-            } else if (keyword && textBefore.endsWith(keyword.slice(0, -1))) {
-              matchLen = keyword.length - 1;
-            } else if (keyword && !cachedSettings.case_sensitive) {
-              if (textBefore.toLowerCase().endsWith(keyword.toLowerCase())) {
-                matchLen = keyword.length;
-              } else if (textBefore.toLowerCase().endsWith(keyword.slice(0, -1).toLowerCase())) {
-                matchLen = keyword.length - 1;
-              }
-            }
-          }
+          const textBefore = (range.startContainer && range.startContainer.nodeType === Node.TEXT_NODE)
+            ? range.startContainer.nodeValue.slice(0, range.startOffset)
+            : null;
+          const matchLen = computeMatchLen(textBefore, keyword, isKeydownTrigger, typedCharsCount);
 
           // Delete the typed keyword sequence
           for (let i = 0; i < matchLen; i++) {
-            document.execCommand('delete', false, null);
+            if (typeof document.execCommand === 'function') {
+              document.execCommand('delete', false, null);
+            }
           }
 
-          let inserted = false;
           try {
             // Primary method: native execCommand insertion preserves paragraph structure and doesn't split lines
-            inserted = document.execCommand('insertText', false, renderedText);
+            inserted = typeof document.execCommand === 'function'
+              ? document.execCommand('insertText', false, renderedText)
+              : false;
             if (inserted && cursorIndex !== -1) {
               const moveBack = renderedText.length - cursorIndex;
               for (let i = 0; i < moveBack; i++) {
@@ -368,13 +678,21 @@
             }
           }
 
-          el.dispatchEvent(new Event('input', { bubbles: true }));
+          if (inserted) {
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            saveCurrentSelection(el);
+          }
         }
+      }
+
+      if (!inserted) {
+        return false;
       }
 
       if (cachedSettings.show_toast) {
         showToast(`Expanded: ${label || keyword}`);
       }
+      return true;
     } finally {
       isExpanding = false;
     }
@@ -383,17 +701,51 @@
   // Listen for direct insertion messages from popup/background
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.action === 'INSERT_SNIPPET') {
-      const targetEl = activeElement || document.activeElement;
+      if (!isSiteAllowed()) {
+        showToast('FlitKey is disabled on this site');
+        sendResponse({ success: false, error: 'Site disabled' });
+        return true;
+      }
+      const targetEl = (activeElement && activeElement.isConnected !== false)
+        ? activeElement
+        : getDeepActiveElement();
+      if (isSensitiveField(targetEl)) {
+        showToast('Expansion declined: sensitive/password field');
+        sendResponse({ success: false, error: 'Target is a sensitive field' });
+        return true;
+      }
       if (isEditable(targetEl)) {
         (async () => {
-          await expandSnippetInElement(targetEl, '', message.snippetText, 'FlitKey Quick Insert');
-          sendResponse({ success: true });
+          const snippetObj = message.snippet || {
+            expansion_text: message.snippetText,
+            read_clipboard: Boolean(message.read_clipboard)
+          };
+          const inserted = await expandSnippetInElement(
+            targetEl,
+            '',
+            message.snippetText,
+            'FlitKey Quick Insert',
+            false,
+            snippetObj
+          );
+          sendResponse(
+            inserted
+              ? { success: true }
+              : { success: false, error: 'Failed to insert snippet at current cursor position' }
+          );
         })();
         return true;
       } else {
         // Fallback: Copy to clipboard if no editable element is focused
         (async () => {
-          const { renderedText } = await FlitKeyPlaceholders.render(message.snippetText);
+          const { renderedText, clipboardBlocked } = await FlitKeyPlaceholders.render(message.snippetText, {
+            allowClipboard: Boolean(message.read_clipboard)
+          });
+          if (clipboardBlocked) {
+            showToast('Clipboard blocked: snippet lacks permission');
+            sendResponse({ success: false, error: 'Clipboard blocked' });
+            return;
+          }
           try {
             await navigator.clipboard.writeText(renderedText);
             showToast('Snippet copied to clipboard!');

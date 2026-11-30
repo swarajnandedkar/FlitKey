@@ -22,9 +22,10 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
+      "matches": ["http://*/*", "https://*/*"],
       "js": [
         "lib/placeholders.js",
+        "lib/storage.js",
         "content_script.js"
       ],
       "run_at": "document_end"
@@ -34,11 +35,14 @@
     "storage",
     "activeTab",
     "scripting",
-    "contextMenus",
+    "contextMenus"
+  ],
+  "optional_permissions": [
     "clipboardRead"
   ],
-  "host_permissions": [
-    "<all_urls>"
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "commands": {
     "_execute_action": {

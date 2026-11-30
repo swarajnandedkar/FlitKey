@@ -57,17 +57,32 @@ def collect_fields(text: str) -> list[Field]:
     return list(fields.values())
 
 
-def _render_datetime(kind: str, arg: str, now: datetime) -> str:
+def _render_datetime(kind: str, arg: str, now: datetime, original: str = "") -> str:
     fmt = _DEFAULT_FORMATS[kind]
+    target = now
+    rest = arg
     match = _OFFSET_RE.match(arg)
     if match:
         amount, unit = int(match.group(1)), match.group(2)
-        now = now + timedelta(**{_OFFSET_UNITS[unit]: amount})
-        arg = arg[match.end():]
-    return now.strftime(arg.strip() or fmt)
+        try:
+            target = now + timedelta(**{_OFFSET_UNITS[unit]: amount})
+        except (OverflowError, ValueError):
+            return original or now.strftime(fmt)
+        rest = arg[match.end():]
+    try:
+        return target.strftime(rest.strip() or fmt)
+    except (OverflowError, ValueError):
+        try:
+            return target.strftime(fmt)
+        except (OverflowError, ValueError):
+            return original or now.strftime(fmt)
 
 
-def render_placeholders(text: str, values: dict[str, str] | None = None) -> str:
+def render_placeholders(
+    text: str,
+    values: dict[str, str] | None = None,
+    clipboard_text: str | None = None,
+) -> str:
     """Expand {{date}}, {{time}}, {{datetime}}, {{clipboard}}, {{field:..}} and {{choice:..}}.
 
     Date tokens accept an offset and/or strftime format: {{date:+7d}}, {{date:%d %b}},
@@ -75,13 +90,13 @@ def render_placeholders(text: str, values: dict[str, str] | None = None) -> str:
     """
     now = datetime.now()
     values = values or {}
-    clipboard: str | None = None
+    clipboard: str | None = clipboard_text
 
     def replace(match: re.Match) -> str:
         nonlocal clipboard
         kind, arg = match.group(1), match.group(2) or ""
         if kind in _DEFAULT_FORMATS:
-            return _render_datetime(kind, arg, now)
+            return _render_datetime(kind, arg, now, match.group(0))
         if kind == "clipboard":
             if clipboard is None:
                 clipboard = _clipboard_text()

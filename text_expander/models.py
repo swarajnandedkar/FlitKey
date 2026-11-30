@@ -35,7 +35,16 @@ _HOTKEY_KEY_ALIASES = {
 
 def normalize_hotkey(value: str) -> str:
     """Normalize a hotkey string so duplicates compare equal across formats."""
-    parts = [part.strip() for part in value.split("+") if part.strip()]
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    if stripped == "+":
+        parts = ["+"]
+    elif stripped.endswith("+") and stripped[:-1].rstrip().endswith("+"):
+        prefix = stripped[:-1].rstrip()[:-1]
+        parts = [part.strip() for part in prefix.split("+") if part.strip()] + ["+"]
+    else:
+        parts = [part.strip() for part in stripped.split("+") if part.strip()]
     if not parts:
         return ""
 

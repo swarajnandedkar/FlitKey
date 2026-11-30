@@ -214,9 +214,17 @@ def _backup_before_replace() -> None:
 
 
 def delete_state() -> bool:
-    """Delete the local FlitKey data file, returning whether it existed."""
-    path = config_path()
-    if not path.exists():
-        return False
-    path.unlink()
-    return True
+    """Delete the local FlitKey data and backup files, returning whether any existed."""
+    config_dir = app_config_dir()
+    path = config_dir / CONFIG_FILE_NAME
+    deleted = False
+    if path.exists():
+        path.unlink()
+        deleted = True
+    for backup in config_dir.glob("config.backup-*.json"):
+        try:
+            backup.unlink()
+            deleted = True
+        except OSError:
+            pass
+    return deleted

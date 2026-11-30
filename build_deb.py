@@ -20,8 +20,35 @@ APPLICATIONS_DIR = BUILD_DIR / "usr" / "share" / "applications"
 PIXMAPS_DIR = BUILD_DIR / "usr" / "share" / "pixmaps"
 OUTPUT_DEB = DIST_DIR / f"{PACKAGE_NAME}_{VERSION}_{ARCH}.deb"
 
-EXCLUDE_NAMES = {"__pycache__", ".git", ".agents", ".codex", "dist", "tests", "build_deb.py", "build_windows.py", "requirements-windows.txt", "flitkey-website", ".claude", ".github", ".gitignore", "installer"}
+EXCLUDE_NAMES = {
+    "__pycache__",
+    ".git",
+    ".agents",
+    ".codex",
+    "dist",
+    "tests",
+    "build_deb.py",
+    "build_windows.py",
+    "requirements-windows.txt",
+    "flitkey-website",
+    ".claude",
+    ".github",
+    ".gitignore",
+    "installer",
+    "FOUNDER_X_STRATEGY.md",
+    "DISTRIBUTION.md",
+    "error_to_improve.md",
+    "handover.md",
+    "product_plan.md",
+    "skills-lock.json",
+}
 EXCLUDE_SUFFIXES = {".pyc", ".pyo"}
+ASSET_EXCLUDE_PATTERNS = (
+    "PRODUCT_HUNT_*.md",
+    "product-hunt-screenshots",
+    "Flitkey Screenshot Main Screen.png",
+    "Flitkey Snippet Customer Support.gif",
+)
 
 
 def clean_dir(path: Path) -> None:
@@ -33,7 +60,7 @@ def clean_dir(path: Path) -> None:
 def should_copy(path: Path) -> bool:
     if path.name in EXCLUDE_NAMES:
         return False
-    if path.name.startswith("FlitKey HP") or path.name.startswith("."):
+    if path.name.startswith(("FlitKey HP", "brag-output-")) or path.name.startswith("."):
         return False
     if path.name in {"chrome_extension", "tools"}:
         return False
@@ -50,10 +77,13 @@ def copy_project_tree() -> None:
             continue
         destination = APP_INSTALL_DIR / source.name
         if source.is_dir():
+            patterns = ["__pycache__", "*.pyc", "*.pyo"]
+            if source.name == "assets":
+                patterns.extend(ASSET_EXCLUDE_PATTERNS)
             shutil.copytree(
                 source,
                 destination,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                ignore=shutil.ignore_patterns(*patterns),
             )
         else:
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -67,7 +97,7 @@ Section: utils
 Priority: optional
 Architecture: {ARCH}
 Maintainer: Local Build <local@example.com>
-Depends: python3, python3-pyqt6, xdotool, xinput, x11-xserver-utils, xclip
+Depends: python3, python3-pyqt6, xdotool, xinput, x11-xserver-utils, x11-utils, xclip
 Description: FlitKey desktop text expander
  FlitKey is a polished Linux desktop text expander with a modern GUI,
  tray integration, autostart support, X11 keyword expansion,

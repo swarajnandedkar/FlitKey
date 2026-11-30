@@ -32,6 +32,23 @@ const FlitKeyPlaceholders = {
     return '';
   },
 
+  _replaceDateTime(text) {
+    const now = new Date();
+    return text
+      .replaceAll('{{date}}', this.formatDate(now))
+      .replaceAll('{{time}}', this.formatTime(now))
+      .replaceAll('{{datetime}}', this.formatDateTime(now));
+  },
+
+  _resolveCursor(text) {
+    let cursorIndex = -1;
+    if (text.includes('{{cursor}}')) {
+      cursorIndex = text.indexOf('{{cursor}}');
+      text = text.replaceAll('{{cursor}}', '');
+    }
+    return { renderedText: text, cursorIndex };
+  },
+
   /**
    * Renders placeholders synchronously (for tokens that don't need async API).
    * Returns object { renderedText, cursorIndex }
@@ -39,39 +56,44 @@ const FlitKeyPlaceholders = {
   renderSync(expansionText) {
     if (!expansionText) return { renderedText: '', cursorIndex: -1 };
 
-    let text = expansionText;
-    const now = new Date();
+    const text = this._replaceDateTime(expansionText);
+    return this._resolveCursor(text);
+  },
 
-    text = text.replaceAll('{{date}}', this.formatDate(now));
-    text = text.replaceAll('{{time}}', this.formatTime(now));
-    text = text.replaceAll('{{datetime}}', this.formatDateTime(now));
-
-    let cursorIndex = -1;
-    if (text.includes('{{cursor}}')) {
-      cursorIndex = text.indexOf('{{cursor}}');
-      text = text.replaceAll('{{cursor}}', '');
-    }
-
-    return { renderedText: text, cursorIndex };
+  hasClipboard(text) {
+    return typeof text === 'string' && text.includes('{{clipboard}}');
   },
 
   /**
    * Renders placeholders in expansionText.
-   * Returns object { renderedText, cursorIndex }
+   * Returns object { renderedText, cursorIndex, clipboardBlocked }
    * cursorIndex is relative to the start of renderedText, or -1 if {{cursor}} is not present.
    */
-  async render(expansionText) {
+  async render(expansionText, options = {}) {
     if (!expansionText) return { renderedText: '', cursorIndex: -1 };
 
     if (!expansionText.includes('{{clipboard}}')) {
       return this.renderSync(expansionText);
     }
 
-    let { renderedText: text, cursorIndex } = this.renderSync(expansionText);
+    let text = this._replaceDateTime(expansionText);
+
+    // Enforce per-snippet clipboard permission flag
+    if (!options.allowClipboard) {
+      text = text.replaceAll('{{clipboard}}', '');
+      const { renderedText, cursorIndex } = this._resolveCursor(text);
+      return {
+        renderedText,
+        cursorIndex,
+        clipboardBlocked: true
+      };
+    }
+
     const clip = await this.getClipboardText();
     text = text.replaceAll('{{clipboard}}', clip);
+    const { renderedText, cursorIndex } = this._resolveCursor(text);
 
-    return { renderedText: text, cursorIndex };
+    return { renderedText, cursorIndex, clipboardBlocked: false };
   }
 };
 

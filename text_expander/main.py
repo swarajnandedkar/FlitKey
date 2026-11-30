@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import time
 
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
@@ -9,6 +10,16 @@ from .branding import APP_ID, APP_NAME
 from .single_instance import SingleInstanceLock
 from .app import AppController
 from .theme import apply_theme
+
+
+def _send_with_retry(command: str, attempts: int = 3, delay_seconds: float = 0.1) -> bool:
+    socket = ipc.socket_name()
+    for attempt in range(attempts):
+        if ipc.send(socket, command):
+            return True
+        if attempt < attempts - 1:
+            time.sleep(delay_seconds)
+    return False
 
 
 def main() -> int:
@@ -21,7 +32,7 @@ def main() -> int:
         # request to the running one instead (this is how `flitkey --picker`
         # bound to a desktop shortcut reaches the app).
         app = QApplication.instance() or QApplication(sys.argv)
-        if ipc.send(ipc.socket_name(), command):
+        if _send_with_retry(command):
             return 0
         QMessageBox.warning(
             None,

@@ -15,4 +15,11 @@ def create_backend() -> RuntimeBackend:
         return WindowsBackend()
     if session_type == "x11":
         return X11Backend()
-    return WaylandBackend()
+    backend = WaylandBackend()
+    if session_type != "wayland":
+        backend.capability_report.session_type = session_type
+        backend.capability_report.status_message = (
+            f"Session '{session_type}' detected: Quick Insert fallback active. "
+            "Typed keyword expansion requires an X11 or Windows session."
+        )
+    return backend

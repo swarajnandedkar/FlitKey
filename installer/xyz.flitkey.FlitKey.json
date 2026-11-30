@@ -4,6 +4,7 @@
   "runtime-version": "6.6",
   "sdk": "org.kde.Sdk",
   "command": "flitkey",
+  "x-runtime-notes": "Requires python3-pyqt6 (generate PyQt6/PyQt6-sip wheel sources with flatpak-pip-generator for offline builds) and X11/Wayland CLI helpers (xinput, xmodmap, xdotool, xprop, xclip or wtype/ydotool).",
   "finish-args": [
     "--share=ipc",
     "--socket=fallback-x11",
@@ -13,11 +14,20 @@
   ],
   "modules": [
     {
+      "name": "python3-pyqt6",
+      "buildsystem": "simple",
+      "build-commands": [
+        "pip3 install --verbose --exists-action=i --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} PyQt6 PyQt6-sip"
+      ],
+      "sources": []
+    },
+    {
       "name": "flitkey",
       "buildsystem": "simple",
       "build-commands": [
         "install -d /app/opt/flitkey",
-        "cp -r * /app/opt/flitkey/",
+        "cp -r run.py text_expander assets LICENSE README.md /app/opt/flitkey/",
+        "find /app/opt/flitkey -name '__pycache__' -type d -exec rm -rf {} +",
         "install -d /app/bin",
         "echo '#!/bin/sh' > /app/bin/flitkey",
         "echo 'exec python3 /app/opt/flitkey/run.py \"$@\"' >> /app/bin/flitkey",
